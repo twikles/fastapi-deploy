@@ -44,7 +44,9 @@ jobs:
     runs-on: ubuntu-latest
     services:
       postgres:
-        image: postgres:16
+        # Image officielle via le miroir public AWS : évite les limites de
+        # téléchargement de Docker Hub (erreur 429) sur les runners GitHub.
+        image: public.ecr.aws/docker/library/postgres:16
         env:
           POSTGRES_DB: testdb
           POSTGRES_USER: test

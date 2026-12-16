@@ -19,7 +19,7 @@ sur **Microsoft Azure** (compatible Azure for Students).
 | 1 | Mise à jour automatisée et idempotente | Ansible (`ansible/site.yml` + rôles) |
 | 2 | Création de la VM + déploiement en une commande | `deploy.yml` (Terraform + Ansible) / `destroy.yml` |
 | 3 | 1 load balancer + 2 VM app + 1 base commune | `architecture: lb` (payant) |
-| 4 | CI/CD | GitHub Actions (`.github/workflows/ci.yml`) |
+| 4 | CI/CD : tests, puis déploiement ou destruction complets (Terraform + Ansible) | GitHub Actions (`.github/workflows/ci.yml`) |
 
 ---
 
@@ -70,13 +70,15 @@ Internet ──:80──► lb (HAProxy)             ├──► base PostgreSQ
 ```
 deploy.yml             Déploiement complet : LA commande unique
 destroy.yml            Destruction de l'infrastructure (avec confirmation)
-config.example.yml     Exemple de configuration (sans secret) à copier en config.yml
+bootstrap.yml          Préparation unique d'Azure et GitHub (état partagé, accès de la pipeline)
+config.yml             Configuration du déploiement (versionnée, sans secret)
 ansible.cfg            Configuration Ansible (lancer les commandes depuis la racine)
 ansible/site.yml       Configuration des serveurs (importé par deploy.yml)
 ansible/roles/         Rôles common, postgresql, app, nginx, haproxy
 ansible/tasks/         Tâches communes à deploy.yml et destroy.yml (config, secrets)
 ansible/inventory/     Inventaire généré + variables communes (group_vars)
-terraform/azure/       VM, réseau, pare-feu et base managée (niveau 3) sur Azure
+terraform/azure/       VM, réseau, pare-feu et base managée (niveau 3) sur Azure ;
+                       backend.hcl = emplacement de l'état Terraform partagé
 terraform/templates/   Gabarit de l'inventaire Ansible généré par Terraform
 app/                   Application FastAPI (main.py, modèles, init_db.py)
 tests/                 Tests pytest (SQLite par défaut, PostgreSQL en CI)
@@ -110,20 +112,19 @@ La VM cible doit être en **Ubuntu 24.04 LTS**.
 
 ## Configuration
 
-```bash
-cp config.example.yml config.yml
-```
-
-Éditez `config.yml` (ignoré par Git) :
+Tout est dans `config.yml`, **versionné** : le PC et la pipeline déploient exactement
+la même chose. Il ne contient aucun secret.
 
 | Clé | Valeurs | Défaut |
 |-----|---------|--------|
 | `provider` | `azure` (Terraform crée les VM), `existing` (VM déjà prête) | — (obligatoire) |
 | `architecture` | `single`, `lb` | `single` |
 | `project` | préfixe des ressources | `fastapi-demo` |
+| `location` | région Azure des VM | `swedencentral` |
+| `github_repo` | dépôt autorisé à déployer (`compte/dépôt`), pour `bootstrap.yml` | — |
 | `ssh_key_path` | clé privée (la `.pub` doit être à côté) | `~/.ssh/id_ed25519` |
 | `ssh_allowed_cidrs` | liste des IP autorisées en SSH | `[0.0.0.0/0, ::/0]` |
-| `terraform_vars` | variables Terraform (`location`, `vm_size`, `db_location`) | `{}` |
+| `terraform_vars` | variables Terraform (`vm_size`, `db_location`) | `{}` |
 | `auto_approve` | applique le plan Terraform sans question | `false` |
 | `vm_host`, `vm_user` | VM existante (`provider: existing`) | —, `ubuntu` |
 
@@ -141,6 +142,7 @@ Aucun secret n'est stocké dans le dépôt.
 | Secret | Où le mettre |
 |--------|--------------|
 | Session Azure | `az login --use-device-code` (connexion dans le navigateur, aucun secret à copier) |
+| Accès Azure de la pipeline | **aucun secret** : connexion OIDC (jeton temporaire signé par GitHub), créée par `bootstrap.yml` |
 | Mot de passe PostgreSQL | **généré automatiquement** au premier lancement dans `.secrets/db_password` (ignoré par Git), ou fourni via `export DB_PASSWORD=...` (≥ 16 caractères `A-Za-z0-9_-`, avec majuscule, minuscule et chiffre) |
 
 Le mot de passe n'apparaît jamais dans les logs Ansible (`no_log`). Sur les VM, il se
@@ -164,8 +166,18 @@ Sans Terraform. Pensez à ouvrir les ports 22 et 80 dans le pare-feu de votre fo
 
 ### Niveau 2 : création de la VM + déploiement
 
+Une seule fois, préparer Azure et GitHub (groupe de ressources, stockage de l'état
+Terraform, accès de la pipeline, variables et secrets GitHub) :
+
 ```bash
-az login --use-device-code         # une fois ; config.yml : provider: azure, architecture: single
+az login --use-device-code
+gh auth login
+ansible-playbook bootstrap.yml     # écrit terraform/azure/backend.hcl : à versionner
+```
+
+Puis, à chaque déploiement (config.yml : `provider: azure`) :
+
+```bash
 ansible-playbook deploy.yml
 ```
 
@@ -295,47 +307,43 @@ Fichier : [.github/workflows/ci.yml](.github/workflows/ci.yml).
 | Événement | Ce qui s'exécute |
 |-----------|------------------|
 | `pull_request` vers `main` | tests + vérifications |
-| `push` sur `main` | tests + vérifications, puis déploiement **si activé** |
-| `workflow_dispatch` (bouton *Run workflow*) | idem `push` |
+| `push` sur `main` | tests + vérifications, puis **déploiement complet** (si `DEPLOY_ENABLED` vaut `true`) |
+| `workflow_dispatch` (Actions > CI/CD > *Run workflow*) | au choix : `deploy` (tests, vérifications, déploiement) ou `destroy` |
 
 Jobs :
 
-- **test** : `ruff check` puis `pytest` contre un vrai PostgreSQL (service Docker de la CI) ;
-- **infra** : `terraform fmt -check` + `terraform validate` (sans identifiants),
-  `ansible-playbook --syntax-check` et `ansible-lint` sur `deploy.yml`, `destroy.yml`, `site.yml` ;
-- **deploy** : lance **le même** `ansible-playbook deploy.yml` qu'en local, en mode
-  `provider=existing`, avec l'inventaire généré par Terraform.
+- **Tests de l'application** : `ruff check` puis `pytest` contre un vrai PostgreSQL ;
+- **Vérification Terraform et Ansible** : `terraform fmt -check` + `terraform validate`,
+  `ansible-playbook --syntax-check` et `ansible-lint` ;
+- **Déploiement** : lance **le même** `ansible-playbook deploy.yml` qu'en local.
+  Terraform crée ou met à jour l'infrastructure, Ansible configure les serveurs. Après
+  une destruction, il **recrée tout** (≈ 15 à 20 min, surtout pour la base managée) ;
+- **Destruction** (bouton uniquement) : `ansible-playbook destroy.yml`, à condition
+  d'avoir tapé le nom du projet (`fastapi-demo`) dans le champ *confirm*.
 
-Le job **deploy** est ignoré tant que la variable `DEPLOY_ENABLED` n'est pas à `true`.
-La CI ne crée ni ne détruit jamais de ressources cloud (l'état Terraform est local) :
-créez l'infrastructure une fois depuis votre poste, puis laissez la CI la mettre à jour.
+Comment le PC et la pipeline partagent la même infrastructure :
 
-Pour l'activer (GitHub > Settings > Secrets and variables > Actions) :
+- **État Terraform partagé** dans un compte de stockage Azure (`terraform/azure/backend.hcl`),
+  avec un verrou : deux déploiements simultanés sont impossibles ;
+- **Connexion à Azure sans mot de passe** (OIDC) : GitHub présente un jeton temporaire
+  signé, accepté seulement pour l'environnement `production` de ce dépôt. L'identité
+  de la pipeline n'a des droits que sur le groupe `fastapi-demo-rg` ;
+- **Garde-fou** : si un changement devait supprimer ou remplacer une ressource, le
+  déploiement s'arrête sans rien appliquer. Seul `destroy` supprime, sur demande explicite.
+
+Tout est configuré par `ansible-playbook bootstrap.yml` (GitHub > Settings > Secrets and
+variables > Actions) :
 
 | Type | Nom | Valeur |
 |------|-----|--------|
-| Secret | `DEPLOY_INVENTORY` | contenu de `ansible/inventory/hosts.ini` (généré par `deploy.yml`) |
-| Secret | `DEPLOY_ENTRYPOINT` | IP publique d'entrée (`terraform output -raw entrypoint_ip`) |
+| Variable | `AZURE_CLIENT_ID`, `AZURE_TENANT_ID`, `AZURE_SUBSCRIPTION_ID` | identité Azure de la pipeline (identifiants publics, pas des secrets) |
+| Variable | `DEPLOY_ENABLED` | `true` : chaque push déploie ; `false` : seulement le bouton |
 | Secret | `SSH_PRIVATE_KEY` | clé privée SSH autorisée sur les VM |
 | Secret | `DB_PASSWORD` | contenu de `.secrets/db_password` |
-| Variable | `DEPLOY_ENABLED` | `true` |
 
-Avec GitHub CLI, depuis la racine du projet :
-
-```bash
-gh secret set DEPLOY_INVENTORY < ansible/inventory/hosts.ini
-terraform -chdir=terraform/azure output -raw entrypoint_ip | gh secret set DEPLOY_ENTRYPOINT
-gh secret set SSH_PRIVATE_KEY < ~/.ssh/id_ed25519
-gh secret set DB_PASSWORD < .secrets/db_password
-gh variable set DEPLOY_ENABLED --body true
-```
-
-Le job utilise l'environnement GitHub `production` : vous pouvez y ajouter une
-approbation manuelle (Settings > Environments). Si SSH est restreint à votre IP, la CI
-(dont les IP varient) ne pourra pas se connecter.
-
-Pour que la CI gère aussi Terraform, il faudrait un backend d'état distant et les
-identifiants cloud en secrets : volontairement hors du chemin de base.
+Les jobs Azure utilisent l'environnement GitHub `production` : vous pouvez y ajouter
+une approbation manuelle (Settings > Environments). Si SSH est restreint à votre IP, la
+pipeline (dont les IP varient) ne pourra pas se connecter.
 
 ---
 
@@ -347,7 +355,7 @@ identifiants cloud en secrets : volontairement hors du chemin de base.
 | `couldn't resolve module/action 'community.general...'` | `ansible-galaxy collection install -r ansible/requirements.yml` |
 | `ignoring it as an ansible.cfg source` | dossier modifiable par tous (souvent sous `/mnt/c`) : cloner dans `~` ou `chmod -R go-w .` |
 | `Aucune session Azure` | `az login --use-device-code` |
-| `RequestDisallowedByPolicy` (Azure) | région interdite par l'abonnement étudiant : `az policy assignment list --query "[].parameters"`, puis `terraform_vars: {location: ...}` |
+| `RequestDisallowedByPolicy` (Azure) | région interdite par l'abonnement étudiant : `az policy assignment list --query "[].parameters"`, puis `location: ...` dans config.yml |
 | `SkuNotAvailable` / `AllocationFailed` (Azure) | taille indisponible : `az vm list-skus --location <région> --resource-type virtualMachines -o table`, puis `terraform_vars: {vm_size: ...}` |
 | `RegionalAllocationFailed` / `SKU is not supported` (base Azure) | `terraform_vars: {db_location: spaincentral}` (ou `switzerlandnorth`) |
 | Ansible : `UNREACHABLE` | VM encore en démarrage (relancer) ; vérifier `ssh_allowed_cidrs` et la clé ; `ssh -i <clé> <user>@<ip>` |
@@ -377,5 +385,16 @@ projet**. Sans terminal interactif, il refuse, sauf avec
 `ansible-playbook destroy.yml -e confirm_destroy=<nom-du-projet>`. Avec
 `provider: existing`, il ne supprime rien (la VM ne vient pas de Terraform).
 
-Ne supprimez pas `terraform/azure/terraform.tfstate` avant d'avoir détruit
-l'infrastructure : sans lui, Terraform ne sait plus quelles ressources supprimer.
+Même chose depuis GitHub : Actions > CI/CD > *Run workflow*, `action` = `destroy`,
+`confirm` = `fastapi-demo`.
+
+Restent ensuite, vides et quasi gratuits, les groupes `fastapi-demo-rg` et
+`fastapi-demo-tfstate-rg` (état Terraform, accès de la pipeline) : c'est ce qui permet
+de tout recréer avec `deploy.yml` ou la pipeline. Pour effacer définitivement le projet
+d'Azure, après le destroy :
+
+```bash
+gh variable set DEPLOY_ENABLED --body false     # plus de déploiement à chaque push
+az group delete -n fastapi-demo-rg
+az group delete -n fastapi-demo-tfstate-rg
+```
