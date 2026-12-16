@@ -8,6 +8,8 @@ le tout lancé par **une seule commande** :
 ./deploy.sh
 ```
 
+Guide pour présenter le projet à l'oral : [DEMO.md](DEMO.md).
+
 Le projet progresse par niveaux, du déploiement sur une VM existante jusqu'à une
 architecture avec load balancer et une pipeline CI/CD.
 

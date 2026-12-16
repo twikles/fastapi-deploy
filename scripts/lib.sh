@@ -1,5 +1,7 @@
 #!/usr/bin/env bash
 # Fonctions partagées par deploy.sh et destroy.sh. Ce fichier est sourcé, pas exécuté.
+# Les variables définies ici sont utilisées par les scripts qui le sourcent :
+# shellcheck disable=SC2034
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 CONFIG_FILE="${CONFIG_FILE:-$ROOT_DIR/deploy.env}"
