@@ -317,8 +317,8 @@ Jobs :
   `ansible-playbook --syntax-check` et `ansible-lint` ;
 - **Déploiement** : lance **le même** `ansible-playbook deploy.yml` qu'en local.
   Terraform crée ou met à jour l'infrastructure, Ansible configure les serveurs. Après
-  une destruction, il **recrée tout** (≈ 15 à 20 min, surtout pour la base managée) ;
-- **Destruction** (bouton uniquement) : `ansible-playbook destroy.yml`, à condition
+  une destruction, il **recrée les VM** et les reconnecte à la base conservée (≈ 9 min en tout, mesuré) ;
+- **Destruction** (bouton uniquement, ≈ 4 min) : `ansible-playbook destroy.yml` (VM et réseau ; la base et ses données restent), à condition
   d'avoir tapé le nom du projet (`fastapi-demo`) dans le champ *confirm*.
 
 Comment le PC et la pipeline partagent la même infrastructure :
@@ -380,20 +380,23 @@ sudo ufw status verbose
 ansible-playbook destroy.yml
 ```
 
-Le playbook affiche les ressources qui seront supprimées puis exige de **taper le nom du
-projet**. Sans terminal interactif, il refuse, sauf avec
-`ansible-playbook destroy.yml -e confirm_destroy=<nom-du-projet>`. Avec
-`provider: existing`, il ne supprime rien (la VM ne vient pas de Terraform).
+Supprime les VM, le réseau et les IP publiques. **La base managée et ses données sont
+conservées** : la recréation prend ≈ 9 min au lieu de 20 (créer une base managée prend
+10 à 15 min chez Azure), et les notes survivent, comme en production où l'on ne jette
+jamais les données. La base seule coûte ≈ 15 €/mois.
+
+Le playbook affiche ce qui sera supprimé et ce qui est conservé, puis exige de **taper le
+nom du projet**. Sans terminal interactif, il refuse, sauf avec
+`-e confirm_destroy=<nom-du-projet>`. Avec `provider: existing`, il ne supprime rien.
 
 Même chose depuis GitHub : Actions > CI/CD > *Run workflow*, `action` = `destroy`,
 `confirm` = `fastapi-demo`.
 
-Restent ensuite, vides et quasi gratuits, les groupes `fastapi-demo-rg` et
-`fastapi-demo-tfstate-rg` (état Terraform, accès de la pipeline) : c'est ce qui permet
-de tout recréer avec `deploy.yml` ou la pipeline. Pour effacer définitivement le projet
-d'Azure, après le destroy :
+Fin du projet : tout supprimer, base comprise, puis les groupes restants (état
+Terraform et accès de la pipeline) :
 
 ```bash
+ansible-playbook destroy.yml -e destroy_database=true
 gh variable set DEPLOY_ENABLED --body false     # plus de déploiement à chaque push
 az group delete -n fastapi-demo-rg
 az group delete -n fastapi-demo-tfstate-rg
