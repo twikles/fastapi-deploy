@@ -28,12 +28,12 @@
 - name: Vérifier la configuration
   ansible.builtin.assert:
     that:
-      - cfg.provider in ['azure', 'hetzner', 'aws', 'existing']
+      - cfg.provider in ['azure', 'existing']
       - cfg.architecture in ['single', 'lb']
       - cfg.project is match('^[a-z][a-z0-9-]{1,20}$')
     fail_msg: >-
       Configuration invalide. Copiez config.example.yml en config.yml et renseignez
-      provider (azure | hetzner | aws | existing), architecture (single | lb) et
+      provider (azure | existing), architecture (single | lb) et
       project (minuscules, chiffres, tirets). Valeurs lues : provider='{{ cfg.provider }}',
       architecture='{{ cfg.architecture }}', project='{{ cfg.project }}'.
     quiet: true
@@ -126,15 +126,6 @@
     quiet: true
   when: cfg.provider == 'azure'
 
-- name: Exiger le jeton Hetzner
-  ansible.builtin.assert:
-    that: >-
-      lookup('ansible.builtin.env', 'HCLOUD_TOKEN') | length > 0 or
-      lookup('ansible.builtin.fileglob', '~/.config/fastapi-deploy/hcloud_token') | length > 0
-    fail_msg: "Jeton Hetzner absent : export HCLOUD_TOKEN=... (ou ~/.config/fastapi-deploy/hcloud_token)"
-    quiet: true
-  when: cfg.provider == 'hetzner'
-
 - name: Préparer les variables d'environnement de Terraform
   ansible.builtin.set_fact:
     tf_env: >-
@@ -151,9 +142,6 @@
                        | map(attribute='key') | map('regex_replace', '^', 'TF_VAR_')
                        | zip(cfg.terraform_vars.values() | map('string'))))
         | combine({'ARM_SUBSCRIPTION_ID': azure_account.stdout | default('')} if cfg.provider == 'azure' else {})
-        | combine({'HCLOUD_TOKEN': lookup('ansible.builtin.env', 'HCLOUD_TOKEN')
-                   or lookup('ansible.builtin.file', '~/.config/fastapi-deploy/hcloud_token' | expanduser)}
-                  if cfg.provider == 'hetzner' else {})
       }}
   no_log: true
   when: cfg.provider != 'existing'

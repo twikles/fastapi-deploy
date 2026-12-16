@@ -1,4 +1,4 @@
-# --- Variables communes à tous les fournisseurs (contrat) ---
+# --- Variables générales ---
 
 variable "project" {
   description = "Préfixe des noms de ressources."

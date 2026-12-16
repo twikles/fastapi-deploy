@@ -7,9 +7,7 @@
 
 # Fournisseur :
 #   existing : VM déjà existante (niveaux 0-1), pas de Terraform
-#   azure    : Microsoft Azure (session : az login --use-device-code)
-#   hetzner  : Hetzner Cloud (jeton dans HCLOUD_TOKEN)
-#   aws      : AWS EC2 (identifiants AWS standards : aws configure)
+#   azure    : Microsoft Azure, créé par Terraform (session : az login --use-device-code)
 provider: azure
 
 # single : 1 VM avec l'application et la base (niveaux 0 à 2)
@@ -28,15 +26,11 @@ ssh_allowed_cidrs:
   - 0.0.0.0/0
   - ::/0
 
-# Variables Terraform propres au fournisseur (facultatif).
+# Variables Terraform (facultatif).
 terraform_vars:
-  location: swedencentral          # Azure : régions autorisées par l'abonnement
-  vm_size: Standard_B2ts_v2        # Azure
-  # db_location: spaincentral      # Azure, niveau 3 : région de la base managée
-  # location: fsn1                 # Hetzner
-  # server_type: cx23              # Hetzner
-  # region: eu-west-3              # AWS
-  # instance_type: t3.micro        # AWS
+  location: swedencentral          # région des VM (régions autorisées par l'abonnement)
+  vm_size: Standard_B2ts_v2        # taille des VM
+  # db_location: spaincentral      # niveau 3 : région de la base managée si différente
 
 # true : applique le plan Terraform sans demander (les suppressions demandent
 # toujours une confirmation).

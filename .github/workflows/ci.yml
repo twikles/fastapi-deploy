@@ -64,7 +64,7 @@ jobs:
         run: terraform fmt -check -recursive terraform
       - name: Validation Terraform (sans identifiants ni backend)
         run: |
-          for dir in terraform/hetzner terraform/aws terraform/azure; do
+          for dir in terraform/azure; do
             terraform -chdir="$dir" init -backend=false -input=false
             terraform -chdir="$dir" validate
           done
