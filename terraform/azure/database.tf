@@ -5,7 +5,7 @@
 
 locals {
   managed_db      = var.architecture == "lb"
-  db_location     = var.db_location != "" ? var.db_location : azurerm_resource_group.this.location
+  db_location     = var.db_location != "" ? var.db_location : data.azurerm_resource_group.this.location
   managed_db_user = "fastapiadmin"
   managed_db_name = "appdb"
   app_servers     = { for name, s in local.servers : name => s if s.role == "app" }
@@ -16,8 +16,8 @@ resource "azurerm_postgresql_flexible_server" "this" {
 
   # Le nom doit être unique dans tout Azure : suffixe dérivé du groupe et de la région
   # (Azure réserve un nom à sa région, même après un échec de création).
-  name                = "${var.project}-pg-${substr(md5("${azurerm_resource_group.this.id}/${local.db_location}"), 0, 6)}"
-  resource_group_name = azurerm_resource_group.this.name
+  name                = "${var.project}-pg-${substr(md5("${data.azurerm_resource_group.this.id}/${local.db_location}"), 0, 6)}"
+  resource_group_name = data.azurerm_resource_group.this.name
   location            = local.db_location
 
   version    = "16"

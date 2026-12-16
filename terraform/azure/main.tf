@@ -17,22 +17,23 @@ locals {
   ssh_cidrs_v4 = [for c in var.ssh_allowed_cidrs : c if !strcontains(c, ":")]
 }
 
-# Toutes les ressources du projet dans un seul groupe : facile à retrouver et à supprimer.
-resource "azurerm_resource_group" "this" {
-  name     = "${var.project}-rg"
-  location = var.location
+# Groupe de ressources du projet, créé une fois par bootstrap.yml (pas par Terraform) :
+# l'identité de la pipeline GitHub n'a de droits que sur ce groupe, il doit donc
+# survivre à un destroy pour que la pipeline puisse tout recréer.
+data "azurerm_resource_group" "this" {
+  name = "${var.project}-rg"
 }
 
 resource "azurerm_virtual_network" "this" {
   name                = "${var.project}-vnet"
-  resource_group_name = azurerm_resource_group.this.name
-  location            = azurerm_resource_group.this.location
+  resource_group_name = data.azurerm_resource_group.this.name
+  location            = data.azurerm_resource_group.this.location
   address_space       = ["10.10.0.0/16"]
 }
 
 resource "azurerm_subnet" "this" {
   name                 = "${var.project}-subnet"
-  resource_group_name  = azurerm_resource_group.this.name
+  resource_group_name  = data.azurerm_resource_group.this.name
   virtual_network_name = azurerm_virtual_network.this.name
   address_prefixes     = ["10.10.1.0/24"]
 }
@@ -40,8 +41,8 @@ resource "azurerm_subnet" "this" {
 # Pare-feu des VM exposées : SSH (restreint) + HTTP.
 resource "azurerm_network_security_group" "web" {
   name                = "${var.project}-web"
-  resource_group_name = azurerm_resource_group.this.name
-  location            = azurerm_resource_group.this.location
+  resource_group_name = data.azurerm_resource_group.this.name
+  location            = data.azurerm_resource_group.this.location
 
   security_rule {
     name                       = "ssh"
@@ -73,8 +74,8 @@ resource "azurerm_network_security_group" "web" {
 # (AllowVnetInBound) ; le filtrage fin des ports 8000 et 5432 est fait par ufw.
 resource "azurerm_network_security_group" "internal" {
   name                = "${var.project}-internal"
-  resource_group_name = azurerm_resource_group.this.name
-  location            = azurerm_resource_group.this.location
+  resource_group_name = data.azurerm_resource_group.this.name
+  location            = data.azurerm_resource_group.this.location
 
   security_rule {
     name                       = "ssh"
@@ -93,8 +94,8 @@ resource "azurerm_public_ip" "this" {
   for_each = local.servers
 
   name                = "${var.project}-${each.key}-ip"
-  resource_group_name = azurerm_resource_group.this.name
-  location            = azurerm_resource_group.this.location
+  resource_group_name = data.azurerm_resource_group.this.name
+  location            = data.azurerm_resource_group.this.location
   allocation_method   = "Static"
   sku                 = "Standard"
 }
@@ -103,8 +104,8 @@ resource "azurerm_network_interface" "this" {
   for_each = local.servers
 
   name                = "${var.project}-${each.key}-nic"
-  resource_group_name = azurerm_resource_group.this.name
-  location            = azurerm_resource_group.this.location
+  resource_group_name = data.azurerm_resource_group.this.name
+  location            = data.azurerm_resource_group.this.location
 
   ip_configuration {
     name                          = "primary"
@@ -128,8 +129,8 @@ resource "azurerm_linux_virtual_machine" "this" {
   for_each = local.servers
 
   name                  = "${var.project}-${each.key}"
-  resource_group_name   = azurerm_resource_group.this.name
-  location              = azurerm_resource_group.this.location
+  resource_group_name   = data.azurerm_resource_group.this.name
+  location              = data.azurerm_resource_group.this.location
   size                  = var.vm_size
   admin_username        = local.admin_user
   network_interface_ids = [azurerm_network_interface.this[each.key].id]

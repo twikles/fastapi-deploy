@@ -1,0 +1,180 @@
+---
+# Préparation unique d'Azure et de GitHub, à lancer UNE fois depuis le PC :
+#   az login --use-device-code
+#   gh auth login
+#   ansible-playbook bootstrap.yml
+#
+# Crée ce qui doit survivre à un destroy (rien de payant à part quelques centimes de stockage) :
+#   - le groupe de ressources du projet (vide ; Terraform y crée VM, réseau et base) ;
+#   - un compte de stockage pour l'état Terraform partagé entre le PC et la pipeline ;
+#   - une identité Azure pour GitHub Actions, connectée par OIDC (aucun mot de passe
+#     stocké dans GitHub), avec des droits limités au groupe du projet ;
+#   - les variables et secrets GitHub dont la pipeline a besoin.
+# Idempotent : relancer ne recrée rien.
+
+- name: Préparer Azure et GitHub pour la pipeline
+  hosts: localhost
+  connection: local
+  gather_facts: false
+  vars:
+    repo_root: "{{ playbook_dir }}"
+    skip_backend_check: true
+  tasks:
+    - name: Lire la configuration et vérifier les prérequis
+      ansible.builtin.include_tasks: ansible/tasks/prepare.yml
+
+    - name: Exiger Azure et un dépôt GitHub
+      ansible.builtin.assert:
+        that:
+          - cfg.provider == 'azure'
+          - cfg.github_repo is match('^[\w.-]+/[\w.-]+$')
+        fail_msg: "bootstrap.yml demande provider: azure et github_repo: <compte>/<dépôt> dans config.yml"
+        quiet: true
+
+    - name: Calculer les noms
+      ansible.builtin.set_fact:
+        subscription_id: "{{ azure_account.stdout }}"
+        project_rg: "{{ cfg.project }}-rg"
+        state_rg: "{{ cfg.project }}-tfstate-rg"
+        # Nom de compte de stockage : unique dans tout Azure, 24 caractères max, sans tiret.
+        state_account: "{{ (cfg.project | replace('-', ''))[:12] }}tf{{ (azure_account.stdout | hash('md5'))[:8] }}"
+        identity_name: "{{ cfg.project }}-github"
+
+    # ------------------------------------------------------------------ Azure
+    - name: Créer les groupes de ressources (projet et état Terraform)
+      ansible.builtin.command: >-
+        az group create -n {{ item }} -l {{ cfg.location }} -o none
+      loop:
+        - "{{ project_rg }}"
+        - "{{ state_rg }}"
+      register: az_out
+      retries: 4
+      delay: 10
+      until: az_out.rc == 0
+      changed_when: false
+
+    - name: Créer le compte de stockage de l'état Terraform
+      ansible.builtin.command: >-
+        az storage account create -n {{ state_account }} -g {{ state_rg }} -l {{ cfg.location }}
+        --sku Standard_LRS --kind StorageV2 --min-tls-version TLS1_2
+        --allow-blob-public-access false --allow-shared-key-access false -o none
+      register: az_out
+      retries: 4
+      delay: 10
+      until: az_out.rc == 0
+      changed_when: false
+
+    - name: Lire l'identité de l'utilisateur connecté
+      ansible.builtin.command: az ad signed-in-user show --query id -o tsv
+      register: me
+      retries: 4
+      delay: 10
+      until: me.rc == 0
+      changed_when: false
+
+    - name: Créer l'identité utilisée par GitHub Actions
+      ansible.builtin.command: >-
+        az identity create -n {{ identity_name }} -g {{ state_rg }} -l {{ cfg.location }}
+        --query "{client: clientId, principal: principalId, tenant: tenantId}" -o json
+      register: identity_out
+      retries: 4
+      delay: 10
+      until: identity_out.rc == 0
+      changed_when: false
+
+    - name: Retenir l'identité
+      ansible.builtin.set_fact:
+        identity: "{{ identity_out.stdout | from_json }}"
+
+    # GitHub présente un jeton signé pour l'environnement "production" de ce dépôt
+    # uniquement : aucun autre dépôt ni aucune autre branche ne peut l'utiliser.
+    - name: Autoriser le dépôt GitHub à se connecter (OIDC)
+      ansible.builtin.command: >-
+        az identity federated-credential create -n github-production
+        --identity-name {{ identity_name }} -g {{ state_rg }}
+        --issuer https://token.actions.githubusercontent.com
+        --subject repo:{{ cfg.github_repo }}:environment:production
+        --audiences api://AzureADTokenExchange -o none
+      register: az_out
+      retries: 4
+      delay: 10
+      until: az_out.rc == 0
+      changed_when: false
+
+    - name: Donner les droits (pipeline sur le projet, pipeline et utilisateur sur l'état)
+      ansible.builtin.command: >-
+        az role assignment create --assignee-object-id {{ item.who }}
+        --assignee-principal-type {{ item.type }} --role "{{ item.role }}" --scope {{ item.scope }} -o none
+      loop:
+        - who: "{{ identity.principal }}"
+          type: ServicePrincipal
+          role: Contributor
+          scope: "/subscriptions/{{ subscription_id }}/resourceGroups/{{ project_rg }}"
+        - who: "{{ identity.principal }}"
+          type: ServicePrincipal
+          role: Storage Blob Data Contributor
+          scope: "{{ storage_scope }}"
+        - who: "{{ me.stdout }}"
+          type: User
+          role: Storage Blob Data Contributor
+          scope: "{{ storage_scope }}"
+      loop_control:
+        label: "{{ item.role }} → {{ item.scope | basename }}"
+      vars:
+        storage_scope: >-
+          /subscriptions/{{ subscription_id }}/resourceGroups/{{ state_rg }}/providers/Microsoft.Storage/storageAccounts/{{ state_account }}
+      register: role_out
+      retries: 5
+      delay: 15
+      until: role_out.rc == 0
+      changed_when: false
+
+    # Les droits mettent parfois quelques minutes à s'appliquer.
+    - name: Créer le conteneur de l'état Terraform
+      ansible.builtin.command: >-
+        az storage container create -n tfstate --account-name {{ state_account }} --auth-mode login -o none
+      register: container_out
+      retries: 10
+      delay: 30
+      until: container_out.rc == 0
+      changed_when: false
+
+    - name: Écrire la configuration de l'état partagé (terraform/azure/backend.hcl, versionné)
+      ansible.builtin.copy:
+        dest: "{{ cfg.tf_dir }}/backend.hcl"
+        mode: "0644"
+        content: |
+          # Écrit par bootstrap.yml : emplacement de l'état Terraform partagé (aucun secret).
+          resource_group_name  = "{{ state_rg }}"
+          storage_account_name = "{{ state_account }}"
+          container_name       = "tfstate"
+          key                  = "{{ cfg.project }}.tfstate"
+          use_azuread_auth     = true
+
+    # ----------------------------------------------------------------- GitHub
+    - name: Renseigner les variables GitHub (identifiants publics, pas des secrets)
+      ansible.builtin.command: >-
+        gh variable set {{ item.key }} --repo {{ cfg.github_repo }} --body {{ item.value }}
+      loop:
+        - { key: AZURE_CLIENT_ID, value: "{{ identity.client }}" }
+        - { key: AZURE_TENANT_ID, value: "{{ identity.tenant }}" }
+        - { key: AZURE_SUBSCRIPTION_ID, value: "{{ subscription_id }}" }
+        - { key: DEPLOY_ENABLED, value: "true" }
+      changed_when: false
+
+    - name: Renseigner les secrets GitHub (clé SSH et mot de passe de la base)
+      ansible.builtin.command:
+        cmd: gh secret set {{ item.key }} --repo {{ cfg.github_repo }}
+        stdin: "{{ item.value }}"
+      loop:
+        - { key: SSH_PRIVATE_KEY, value: "{{ lookup('ansible.builtin.file', cfg.ssh_key_path) }}" }
+        - { key: DB_PASSWORD, value: "{{ deploy_db_password }}" }
+      changed_when: false
+      no_log: true
+
+    - name: Terminé
+      ansible.builtin.debug:
+        msg:
+          - "Azure et GitHub sont prêts. État Terraform : {{ state_account }}/tfstate"
+          - "Versionnez terraform/azure/backend.hcl, puis : ansible-playbook deploy.yml"
+          - "La pipeline (onglet Actions > CI/CD > Run workflow) peut déployer ou détruire."

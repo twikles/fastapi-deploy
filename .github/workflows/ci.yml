@@ -2,14 +2,19 @@
 #
 # Déclencheurs :
 #   - pull_request vers main : vérifications seulement (tests + lint)
-#   - push sur main          : vérifications, puis déploiement SI activé
-#   - workflow_dispatch      : lancement manuel (onglet Actions), mêmes règles que push
+#   - push sur main          : vérifications, puis déploiement complet (Terraform + Ansible)
+#   - workflow_dispatch      : lancement manuel (onglet Actions > CI/CD > Run workflow),
+#                              avec le choix deploy (créer / mettre à jour) ou destroy
 #
-# Le déploiement ne s'exécute que si la variable de dépôt DEPLOY_ENABLED vaut "true"
-# (Settings > Secrets and variables > Actions > Variables) et que les secrets sont
-# renseignés : voir la section CI/CD du README. Il cible des VM déjà créées
-# par ansible-playbook deploy.yml (provider=existing) : la CI ne crée ni ne détruit
-# aucune ressource cloud, elle met à jour les serveurs existants.
+# Le déploiement lance le MÊME playbook qu'en local (ansible-playbook deploy.yml) :
+# Terraform crée ou met à jour l'infrastructure (état partagé dans Azure), puis Ansible
+# configure les serveurs. Après un destroy, un deploy recrée tout.
+# Garde-fous : une suppression de ressource n'est jamais appliquée par un deploy
+# (le déploiement s'arrête), et destroy exige de taper le nom du projet.
+#
+# Prérequis (une fois, depuis le PC) : ansible-playbook bootstrap.yml, qui crée
+# l'identité Azure de la pipeline (OIDC, sans mot de passe) et renseigne les
+# variables et secrets GitHub. Variable DEPLOY_ENABLED=false pour couper les push.
 name: CI/CD
 
 on:
@@ -18,6 +23,16 @@ on:
   push:
     branches: [main]
   workflow_dispatch:
+    inputs:
+      action:
+        description: "deploy = créer ou mettre à jour ; destroy = tout supprimer"
+        type: choice
+        options: [deploy, destroy]
+        default: deploy
+      confirm:
+        description: "Pour destroy uniquement : tapez le nom du projet (fastapi-demo)"
+        type: string
+        default: ""
 
 permissions:
   contents: read
@@ -25,6 +40,7 @@ permissions:
 jobs:
   test:
     name: Tests de l'application
+    if: github.event_name != 'workflow_dispatch' || inputs.action == 'deploy'
     runs-on: ubuntu-latest
     services:
       postgres:
@@ -56,6 +72,7 @@ jobs:
 
   infra:
     name: Vérification Terraform et Ansible
+    if: github.event_name != 'workflow_dispatch' || inputs.action == 'deploy'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -64,56 +81,78 @@ jobs:
         run: terraform fmt -check -recursive terraform
       - name: Validation Terraform (sans identifiants ni backend)
         run: |
-          for dir in terraform/azure; do
-            terraform -chdir="$dir" init -backend=false -input=false
-            terraform -chdir="$dir" validate
-          done
+          terraform -chdir=terraform/azure init -backend=false -input=false
+          terraform -chdir=terraform/azure validate
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
       - name: Installer Ansible et ansible-lint
         run: pip install ansible-core ansible-lint
-      - name: Lint Ansible (playbooks de déploiement, destruction et configuration)
+      - name: Lint Ansible (playbooks et rôles)
         run: |
           ansible-galaxy collection install -r ansible/requirements.yml -p ansible/collections
           cp ansible/inventory/hosts.example.ini ansible/inventory/hosts.ini
-          cp config.example.yml config.yml
-          ansible-playbook --syntax-check deploy.yml destroy.yml
-          ansible-lint deploy.yml destroy.yml ansible/site.yml
+          ansible-playbook --syntax-check bootstrap.yml deploy.yml destroy.yml
+          ansible-lint bootstrap.yml deploy.yml destroy.yml ansible/site.yml
 
-  deploy:
-    name: Déploiement
+  azure:
+    # Un seul job pour deploy et destroy : mêmes outils, même identité, même verrou.
+    name: ${{ (github.event_name == 'workflow_dispatch' && inputs.action == 'destroy') && 'Destruction' || 'Déploiement' }}
     needs: [test, infra]
     if: >-
-      vars.DEPLOY_ENABLED == 'true' &&
+      !cancelled() && needs.test.result != 'failure' && needs.infra.result != 'failure' &&
       github.ref == 'refs/heads/main' &&
-      (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
+      (
+        (github.event_name == 'workflow_dispatch') ||
+        (github.event_name == 'push' && vars.DEPLOY_ENABLED == 'true')
+      )
     runs-on: ubuntu-latest
     environment: production
+    # Jamais deux déploiements ou destructions en même temps.
     concurrency:
-      group: deploy-production
+      group: azure-production
       cancel-in-progress: false
+    permissions:
+      contents: read
+      id-token: write   # jeton OIDC présenté à Azure (aucun mot de passe Azure stocké)
     env:
-      # Inventaire généré par Terraform lors du premier déploiement local + IP d'entrée.
-      DEPLOY_INVENTORY: ${{ secrets.DEPLOY_INVENTORY }}
-      DEPLOY_ENTRYPOINT: ${{ secrets.DEPLOY_ENTRYPOINT }}
+      ACTION: ${{ github.event_name == 'workflow_dispatch' && inputs.action || 'deploy' }}
+      # Terraform s'authentifie par OIDC avec l'identité créée par bootstrap.yml.
+      ARM_USE_OIDC: "true"
+      ARM_CLIENT_ID: ${{ vars.AZURE_CLIENT_ID }}
+      ARM_TENANT_ID: ${{ vars.AZURE_TENANT_ID }}
+      ARM_SUBSCRIPTION_ID: ${{ vars.AZURE_SUBSCRIPTION_ID }}
       # Lu par deploy.yml (variable d'environnement, jamais écrit dans le dépôt).
       DB_PASSWORD: ${{ secrets.DB_PASSWORD }}
     steps:
       - uses: actions/checkout@v4
-      - name: Vérifier que les secrets sont configurés
+
+      - name: Vérifier la configuration GitHub
         env:
           SSH_PRIVATE_KEY: ${{ secrets.SSH_PRIVATE_KEY }}
         run: |
           missing=""
-          [ -n "$DEPLOY_INVENTORY" ] || missing="$missing DEPLOY_INVENTORY"
-          [ -n "$DEPLOY_ENTRYPOINT" ] || missing="$missing DEPLOY_ENTRYPOINT"
+          [ -n "$ARM_CLIENT_ID" ] || missing="$missing AZURE_CLIENT_ID"
+          [ -n "$ARM_TENANT_ID" ] || missing="$missing AZURE_TENANT_ID"
+          [ -n "$ARM_SUBSCRIPTION_ID" ] || missing="$missing AZURE_SUBSCRIPTION_ID"
           [ -n "$DB_PASSWORD" ] || missing="$missing DB_PASSWORD"
           [ -n "$SSH_PRIVATE_KEY" ] || missing="$missing SSH_PRIVATE_KEY"
           if [ -n "$missing" ]; then
-            echo "::error::Secrets manquants :$missing (voir README, section CI/CD)"
+            echo "::error::Manquant :$missing. Lancez une fois ansible-playbook bootstrap.yml (voir README)."
             exit 1
           fi
+
+      - name: Connexion à Azure (OIDC)
+        uses: azure/login@v2
+        with:
+          client-id: ${{ vars.AZURE_CLIENT_ID }}
+          tenant-id: ${{ vars.AZURE_TENANT_ID }}
+          subscription-id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+
+      - uses: hashicorp/setup-terraform@v3
+        with:
+          # Sans l'enveloppe : Ansible lit la sortie JSON brute de terraform.
+          terraform_wrapper: false
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
@@ -121,20 +160,41 @@ jobs:
         run: |
           pip install ansible-core
           ansible-galaxy collection install -r ansible/requirements.yml -p ansible/collections
-      - name: Installer la clé SSH et l'inventaire
+
+      - name: Installer la clé SSH
         env:
           SSH_PRIVATE_KEY: ${{ secrets.SSH_PRIVATE_KEY }}
         run: |
           umask 077
           printf '%s\n' "$SSH_PRIVATE_KEY" > "$RUNNER_TEMP/ci_ssh_key"
-          printf '%s\n' "$DEPLOY_INVENTORY" > "$RUNNER_TEMP/inventory.ini"
+          ssh-keygen -y -f "$RUNNER_TEMP/ci_ssh_key" > "$RUNNER_TEMP/ci_ssh_key.pub"
+
       - name: Déployer (même playbook qu'en local)
+        if: env.ACTION == 'deploy'
         run: >-
           ansible-playbook deploy.yml
-          -e provider=existing
-          -e "existing_inventory=$RUNNER_TEMP/inventory.ini"
-          -e "entrypoint_host=$DEPLOY_ENTRYPOINT"
+          -e auto_approve=true
           -e "ssh_key_path=$RUNNER_TEMP/ci_ssh_key"
-      - name: Supprimer la clé SSH et l'inventaire
+
+      - name: Détruire (exige le nom du projet)
+        if: env.ACTION == 'destroy'
+        env:
+          CONFIRM: ${{ inputs.confirm }}
+        run: |
+          jq -n --arg c "$CONFIRM" --arg k "$RUNNER_TEMP/ci_ssh_key" \
+            '{confirm_destroy: $c, ssh_key_path: $k}' > "$RUNNER_TEMP/destroy_vars.json"
+          ansible-playbook destroy.yml -e "@$RUNNER_TEMP/destroy_vars.json"
+
+      - name: Résumé
+        if: success()
+        run: |
+          if [ "$ACTION" = deploy ]; then
+            ip=$(terraform -chdir=terraform/azure output -raw entrypoint_ip)
+            echo "### Application en ligne : http://$ip  (documentation : http://$ip/docs)" >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "### Infrastructure supprimée. Relancer la pipeline avec deploy pour tout recréer." >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+      - name: Supprimer la clé SSH
         if: always()
-        run: rm -f "$RUNNER_TEMP/ci_ssh_key" "$RUNNER_TEMP/inventory.ini"
+        run: rm -f "$RUNNER_TEMP/ci_ssh_key" "$RUNNER_TEMP/ci_ssh_key.pub" "$RUNNER_TEMP/destroy_vars.json"

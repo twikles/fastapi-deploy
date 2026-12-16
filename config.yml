@@ -1,0 +1,45 @@
+---
+# Configuration du déploiement, lue par bootstrap.yml, deploy.yml et destroy.yml.
+# Versionnée dans Git : le PC et la pipeline GitHub déploient exactement la même chose.
+# AUCUN secret ici : la clé SSH et le mot de passe de la base restent hors du dépôt
+# (~/.ssh, .secrets/ ou secrets GitHub).
+# Toute valeur peut être remplacée en ligne de commande : -e architecture=single
+
+# Fournisseur :
+#   azure    : Microsoft Azure, créé par Terraform (session : az login --use-device-code)
+#   existing : VM déjà existante (niveaux 0-1), pas de Terraform
+provider: azure
+
+# single : 1 VM avec l'application et la base (niveaux 0 à 2)
+# lb     : 1 load balancer + 2 VM application + base managée commune (niveau 3)
+architecture: lb
+
+# Préfixe des ressources cloud (minuscules, chiffres, tirets)
+project: fastapi-demo
+
+# Région Azure des VM (régions autorisées par l'abonnement étudiant : voir README)
+location: swedencentral
+
+# Dépôt GitHub autorisé à déployer sur Azure (utilisé par bootstrap.yml)
+github_repo: twikles/fastapi-deploy
+
+# Clé SSH privée ; la clé publique doit exister à côté avec l'extension .pub
+ssh_key_path: ~/.ssh/id_ed25519
+
+# Adresses autorisées en SSH. 0.0.0.0/0 est nécessaire pour la pipeline GitHub
+# (ses adresses changent à chaque exécution) ; l'accès reste limité à la clé SSH.
+ssh_allowed_cidrs:
+  - 0.0.0.0/0
+
+# Variables Terraform (facultatif)
+terraform_vars:
+  vm_size: Standard_B2ts_v2        # taille des VM
+  db_location: spaincentral        # région de la base managée (capacité absente en Suède)
+
+# true : applique le plan Terraform sans demander. Les suppressions demandent
+# TOUJOURS une confirmation (dans la pipeline : elles sont refusées).
+auto_approve: false
+
+# --- provider: existing uniquement ---
+# vm_host: 203.0.113.10            # IP ou nom DNS (Ubuntu 24.04, SSH par clé, sudo sans mot de passe)
+# vm_user: ubuntu

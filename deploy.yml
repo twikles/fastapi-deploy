@@ -31,6 +31,9 @@
             state: planned
             plan_file: "{{ cfg.tf_dir }}/tfplan"
             force_init: true
+            # État partagé dans Azure (écrit par bootstrap.yml) : même état en local et en CI.
+            backend_config_files:
+              - "{{ cfg.tf_dir }}/backend.hcl"
           register: tf_plan
 
         - name: Analyser le plan
@@ -62,6 +65,7 @@
             tf_deletes: "{{ tf_changes | selectattr('change.actions', 'contains', 'delete') | map(attribute='address') | list }}"
 
         # Une suppression demande TOUJOURS une confirmation explicite, même avec auto_approve.
+        # Sans terminal (pipeline), la question reste sans réponse : le déploiement s'arrête.
         - name: Confirmer les suppressions
           ansible.builtin.pause:
             prompt: >-

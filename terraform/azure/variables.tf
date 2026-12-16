@@ -35,11 +35,7 @@ variable "ssh_allowed_cidrs" {
 
 # --- Variables propres à Azure ---
 
-variable "location" {
-  description = "Région Azure. Les abonnements étudiants n'autorisent souvent que quelques régions."
-  type        = string
-  default     = "swedencentral" # régions autorisées varient : voir README
-}
+# La région des VM est celle du groupe de ressources (config.yml : location).
 
 variable "db_location" {
   description = "Région de la base managée (niveau 3). Vide = même région que les VM. Utile quand Azure manque de capacité PostgreSQL dans la région des VM."

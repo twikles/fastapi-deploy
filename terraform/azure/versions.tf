@@ -8,19 +8,20 @@ terraform {
     }
   }
 
-  # Backend distant optionnel (travail en équipe / CI) :
-  # backend "azurerm" { ... }
+  # État partagé dans un compte de stockage Azure (créé par bootstrap.yml) : le PC et
+  # la pipeline GitHub voient la même infrastructure, avec verrou contre deux
+  # exécutions simultanées. Paramètres : backend.hcl (écrit par bootstrap.yml).
+  backend "azurerm" {}
 }
 
-# Authentification : session `az login` (Azure CLI).
+# Authentification : session `az login` en local, OIDC (sans secret) dans GitHub Actions.
 # L'abonnement est lu dans ARM_SUBSCRIPTION_ID (renseigné par deploy.yml).
 provider "azurerm" {
+  # Les fournisseurs de ressources Azure sont déjà enregistrés sur l'abonnement :
+  # on saute cette étape, qui demanderait des droits sur tout l'abonnement.
+  resource_provider_registrations = "none"
+
   features {
-    # Le groupe de ressources est dédié au projet : destroy.yml le supprime entièrement,
-    # même si Azure y a laissé un objet orphelin (ex. disque système).
-    resource_group {
-      prevent_deletion_if_contains_resources = false
-    }
     virtual_machine {
       delete_os_disk_on_deletion = true
     }

@@ -19,6 +19,8 @@
       provider: "{{ provider | default('') }}"
       architecture: "{{ architecture | default('single') }}"
       project: "{{ project | default('fastapi-demo') }}"
+      location: "{{ location | default('swedencentral') }}"
+      github_repo: "{{ github_repo | default('') }}"
       ssh_key_path: "{{ ssh_key_path | default('~/.ssh/id_ed25519') | expanduser }}"
       ssh_allowed_cidrs: "{{ ssh_allowed_cidrs | default(['0.0.0.0/0', '::/0']) }}"
       terraform_vars: "{{ terraform_vars | default({}) }}"
@@ -32,7 +34,7 @@
       - cfg.architecture in ['single', 'lb']
       - cfg.project is match('^[a-z][a-z0-9-]{1,20}$')
     fail_msg: >-
-      Configuration invalide. Copiez config.example.yml en config.yml et renseignez
+      Configuration invalide. Vérifiez config.yml :
       provider (azure | existing), architecture (single | lb) et
       project (minuscules, chiffres, tirets). Valeurs lues : provider='{{ cfg.provider }}',
       architecture='{{ cfg.architecture }}', project='{{ cfg.project }}'.
@@ -125,6 +127,19 @@
     fail_msg: "Aucune session Azure. Connectez-vous : az login --use-device-code"
     quiet: true
   when: cfg.provider == 'azure'
+
+- name: Chercher la configuration de l'état Terraform partagé
+  ansible.builtin.stat:
+    path: "{{ cfg.tf_dir }}/backend.hcl"
+  register: backend_file
+  when: cfg.provider == 'azure' and not (skip_backend_check | default(false) | bool)
+
+- name: Exiger l'initialisation Azure (une seule fois)
+  ansible.builtin.assert:
+    that: backend_file.stat.exists
+    fail_msg: "Azure n'est pas encore préparé pour ce projet. Lancez une fois : ansible-playbook bootstrap.yml"
+    quiet: true
+  when: cfg.provider == 'azure' and not (skip_backend_check | default(false) | bool)
 
 - name: Préparer les variables d'environnement de Terraform
   ansible.builtin.set_fact:

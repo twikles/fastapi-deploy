@@ -22,6 +22,12 @@
     - name: Infrastructure Terraform
       environment: "{{ tf_env }}"
       block:
+        - name: Se connecter à l'état Terraform partagé
+          ansible.builtin.command: terraform init -input=false -reconfigure -backend-config=backend.hcl
+          args:
+            chdir: "{{ cfg.tf_dir }}"
+          changed_when: false
+
         - name: Lister les ressources gérées
           ansible.builtin.command: terraform state list
           args:
@@ -67,4 +73,8 @@
 
         - name: Terminé
           ansible.builtin.debug:
-            msg: "Infrastructure supprimée. Le mot de passe de la base reste dans .secrets/ (supprimez-le si besoin)."
+            msg: >-
+              Infrastructure supprimée (VM, réseau, base). Restent, vides et gratuits : le groupe
+              {{ cfg.project }}-rg et l'état Terraform, pour pouvoir tout recréer avec deploy.yml
+              ou la pipeline. Pour tout effacer : az group delete -n {{ cfg.project }}-rg ;
+              az group delete -n {{ cfg.project }}-tfstate-rg

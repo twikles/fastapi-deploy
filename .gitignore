@@ -1,5 +1,4 @@
 # Configuration et secrets locaux
-config.yml
 *.env
 deploy.env
 .secrets/
