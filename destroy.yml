@@ -1,7 +1,10 @@
 ---
-# Destruction de toute l'infrastructure créée par deploy.yml :
-#   ansible-playbook destroy.yml
+# Destruction de l'infrastructure créée par deploy.yml :
+#   ansible-playbook destroy.yml                          VM, réseau, IP publiques ; la base managée et ses données restent
+#   ansible-playbook destroy.yml -e destroy_database=true TOUT, base comprise (fin du projet)
 #
+# Garder la base rend la recréation rapide (≈ 5 min au lieu de 20 : créer une base
+# managée prend 10 à 15 min chez Azure) et conserve les données, comme en production.
 # Demande de taper le nom du projet. Sans terminal (CI), passez-le explicitement :
 #   ansible-playbook destroy.yml -e confirm_destroy=fastapi-demo
 
@@ -11,6 +14,8 @@
   gather_facts: false
   vars:
     repo_root: "{{ playbook_dir }}"
+    # Ressources conservées sauf avec -e destroy_database=true.
+    database_pattern: '^azurerm_postgresql_flexible_server(_database)?\.'
   tasks:
     - name: Lire la configuration et vérifier les prérequis
       ansible.builtin.include_tasks: ansible/tasks/prepare.yml
@@ -34,24 +39,37 @@
             chdir: "{{ cfg.tf_dir }}"
           register: tf_state
           changed_when: false
-          failed_when: false
+
+        - name: Choisir les ressources à supprimer
+          ansible.builtin.set_fact:
+            full_destroy: "{{ destroy_database | default(false) | bool }}"
+            # Adresses sans l'indice (ex. azurerm_linux_virtual_machine.this) : une par type.
+            destroy_targets: >-
+              {{ tf_state.stdout_lines | map('regex_replace', '\[.*$', '') | unique
+                 | reject('match', database_pattern) | list }}
+            kept: "{{ tf_state.stdout_lines | select('match', database_pattern) | list }}"
 
         - name: Rien à détruire
           ansible.builtin.debug:
-            msg: "Aucune ressource dans l'état Terraform ({{ cfg.provider }}) : rien à détruire."
-          when: tf_state.stdout_lines | default([]) | length == 0
+            msg: >-
+              Rien à détruire{{ ' (seule la base managée reste ; -e destroy_database=true pour la supprimer)'
+              if kept | length > 0 else '' }}.
+          when: (full_destroy | bool and tf_state.stdout_lines | length == 0) or (not full_destroy | bool and destroy_targets | length == 0)
 
         - name: Arrêter s'il n'y a rien à détruire
           ansible.builtin.meta: end_play
-          when: tf_state.stdout_lines | default([]) | length == 0
+          when: (full_destroy | bool and tf_state.stdout_lines | length == 0) or (not full_destroy | bool and destroy_targets | length == 0)
 
         - name: Afficher ce qui va être supprimé
           ansible.builtin.debug:
-            msg: "{{ ['Ressources qui seront SUPPRIMÉES définitivement :'] + tf_state.stdout_lines }}"
+            msg: >-
+              {{ ['Ressources qui seront SUPPRIMÉES définitivement :']
+                 + (tf_state.stdout_lines if full_destroy | bool else tf_state.stdout_lines | reject('match', database_pattern) | list)
+                 + ([] if full_destroy | bool or kept | length == 0 else ['', 'Conservées (base et données) :'] + kept) }}
 
         - name: Demander la confirmation
           ansible.builtin.pause:
-            prompt: "Tapez le nom du projet ({{ cfg.project }}) pour tout supprimer, autre chose pour annuler"
+            prompt: "Tapez le nom du projet ({{ cfg.project }}) pour confirmer la suppression, autre chose pour annuler"
           register: confirmation
           when: confirm_destroy | default('') != cfg.project
 
@@ -65,6 +83,7 @@
           community.general.terraform:
             project_path: "{{ cfg.tf_dir }}"
             state: absent
+            targets: "{{ [] if full_destroy | bool else destroy_targets }}"
 
         - name: Supprimer l'inventaire devenu obsolète
           ansible.builtin.file:
@@ -74,7 +93,7 @@
         - name: Terminé
           ansible.builtin.debug:
             msg: >-
-              Infrastructure supprimée (VM, réseau, base). Restent, vides et gratuits : le groupe
-              {{ cfg.project }}-rg et l'état Terraform, pour pouvoir tout recréer avec deploy.yml
-              ou la pipeline. Pour tout effacer : az group delete -n {{ cfg.project }}-rg ;
-              az group delete -n {{ cfg.project }}-tfstate-rg
+              {{ 'Tout est supprimé, base comprise.' if full_destroy | bool or kept | length == 0
+                 else 'VM et réseau supprimés ; la base managée et ses données sont conservées.' }}
+              Restent, vides et quasi gratuits, les groupes {{ cfg.project }}-rg et {{ cfg.project }}-tfstate-rg :
+              deploy.yml ou la pipeline peuvent tout recréer.

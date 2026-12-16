@@ -5,10 +5,11 @@
 #   - push sur main          : vérifications, puis déploiement complet (Terraform + Ansible)
 #   - workflow_dispatch      : lancement manuel (onglet Actions > CI/CD > Run workflow),
 #                              avec le choix deploy (créer / mettre à jour) ou destroy
+#                              (VM et réseau ; la base managée reste pour recréer en ≈ 5 min)
 #
 # Le déploiement lance le MÊME playbook qu'en local (ansible-playbook deploy.yml) :
 # Terraform crée ou met à jour l'infrastructure (état partagé dans Azure), puis Ansible
-# configure les serveurs. Après un destroy, un deploy recrée tout.
+# configure les serveurs. Après un destroy, un deploy recrée les VM et les reconnecte à la base.
 # Garde-fous : une suppression de ressource n'est jamais appliquée par un deploy
 # (le déploiement s'arrête), et destroy exige de taper le nom du projet.
 #
@@ -25,7 +26,7 @@ on:
   workflow_dispatch:
     inputs:
       action:
-        description: "deploy = créer ou mettre à jour ; destroy = tout supprimer"
+        description: "deploy = créer ou mettre à jour ; destroy = supprimer VM et réseau (la base et ses données restent)"
         type: choice
         options: [deploy, destroy]
         default: deploy
