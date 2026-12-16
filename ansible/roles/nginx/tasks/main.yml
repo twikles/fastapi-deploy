@@ -1,0 +1,39 @@
+---
+- name: Installer nginx
+  ansible.builtin.apt:
+    name: nginx
+    lock_timeout: 300
+
+- name: Configurer le reverse proxy vers FastAPI
+  ansible.builtin.template:
+    src: site.conf.j2
+    dest: "/etc/nginx/sites-available/{{ app_name }}"
+    owner: root
+    group: root
+    mode: "0644"
+  notify: Recharger nginx
+
+- name: Activer le site
+  ansible.builtin.file:
+    src: "/etc/nginx/sites-available/{{ app_name }}"
+    dest: "/etc/nginx/sites-enabled/{{ app_name }}"
+    state: link
+  notify: Recharger nginx
+
+- name: Désactiver le site par défaut
+  ansible.builtin.file:
+    path: /etc/nginx/sites-enabled/default
+    state: absent
+  notify: Recharger nginx
+
+- name: Démarrer nginx au boot
+  ansible.builtin.service:
+    name: nginx
+    state: started
+    enabled: true
+
+- name: Ouvrir le port HTTP
+  community.general.ufw:
+    rule: allow
+    port: "80"
+    proto: tcp

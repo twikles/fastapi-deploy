@@ -1,0 +1,28 @@
+---
+- name: Attendre la fin de cloud-init (premier démarrage de la VM)
+  ansible.builtin.command: cloud-init status --wait
+  changed_when: false
+  failed_when: false  # certaines images n'utilisent pas cloud-init
+
+- name: Installer les paquets de base
+  ansible.builtin.apt:
+    name:
+      - acl          # nécessaire pour `become_user` vers un utilisateur non privilégié
+      - curl
+      - ufw
+      - unattended-upgrades
+    update_cache: true
+    cache_valid_time: 3600
+    lock_timeout: 300
+
+- name: Autoriser SSH dans le pare-feu (avant de l'activer !)
+  community.general.ufw:
+    rule: allow
+    port: "22"
+    proto: tcp
+
+- name: Activer le pare-feu en refusant tout le trafic entrant par défaut
+  community.general.ufw:
+    state: enabled
+    direction: incoming
+    policy: deny

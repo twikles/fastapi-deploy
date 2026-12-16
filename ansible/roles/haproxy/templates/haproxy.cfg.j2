@@ -1,0 +1,41 @@
+# {{ ansible_managed }}
+global
+    log /dev/log local0
+    maxconn 2000
+    user haproxy
+    group haproxy
+    daemon
+
+defaults
+    mode http
+    log global
+    option httplog
+    option forwardfor
+    timeout connect 5s
+    timeout client 30s
+    timeout server 30s
+
+frontend http_in
+    bind *:80
+    default_backend fastapi_apps
+
+backend fastapi_apps
+    # Répartition tour à tour entre les VM applicatives.
+    balance roundrobin
+    # Health check actif : GET /health toutes les 5 s.
+    # Une VM est retirée après 3 échecs, réintégrée après 2 succès.
+    option httpchk
+    http-check send meth GET uri /health
+    http-check expect status 200
+    default-server inter 5s fall 3 rise 2
+{% for host in groups['app'] %}
+    server {{ host }} {{ hostvars[host]['private_ip'] }}:{{ app_port }} check
+{% endfor %}
+
+# Page de statistiques, accessible uniquement via un tunnel SSH :
+#   ssh -L 8404:127.0.0.1:8404 <utilisateur>@<ip-du-lb>  puis http://localhost:8404
+listen stats
+    bind 127.0.0.1:8404
+    stats enable
+    stats uri /
+    stats refresh 5s

@@ -1,0 +1,27 @@
+---
+- name: Installer HAProxy
+  ansible.builtin.apt:
+    name: haproxy
+    lock_timeout: 300
+
+- name: Configurer la répartition de charge et les health checks
+  ansible.builtin.template:
+    src: haproxy.cfg.j2
+    dest: /etc/haproxy/haproxy.cfg
+    owner: root
+    group: root
+    mode: "0644"
+    validate: haproxy -c -f %s
+  notify: Recharger HAProxy
+
+- name: Démarrer HAProxy au boot
+  ansible.builtin.service:
+    name: haproxy
+    state: started
+    enabled: true
+
+- name: Ouvrir le port HTTP
+  community.general.ufw:
+    rule: allow
+    port: "80"
+    proto: tcp

@@ -1,0 +1,133 @@
+# Pipeline CI/CD (niveau 4)
+#
+# Déclencheurs :
+#   - pull_request vers main : vérifications seulement (tests + lint)
+#   - push sur main          : vérifications, puis déploiement SI activé
+#   - workflow_dispatch      : lancement manuel (onglet Actions), mêmes règles que push
+#
+# Le déploiement ne s'exécute que si la variable de dépôt DEPLOY_ENABLED vaut "true"
+# (Settings > Secrets and variables > Actions > Variables) et que les secrets sont
+# renseignés : voir la section CI/CD du README. Il cible une VM existante
+# (PROVIDER=existing) : la CI ne crée ni ne détruit aucune ressource cloud.
+name: CI/CD
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: Tests de l'application
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_DB: testdb
+          POSTGRES_USER: test
+          POSTGRES_PASSWORD: test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U test -d testdb"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    env:
+      TEST_DATABASE_URL: postgresql+psycopg://test:test@localhost:5432/testdb
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+      - run: pip install -r requirements-dev.txt
+      - name: Lint Python (ruff)
+        run: ruff check .
+      - name: Tests (pytest sur PostgreSQL)
+        run: pytest -v
+
+  infra:
+    name: Vérification Terraform, Ansible et scripts
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: hashicorp/setup-terraform@v3
+      - name: Format Terraform
+        run: terraform fmt -check -recursive terraform
+      - name: Validation Terraform (sans identifiants ni backend)
+        run: |
+          for dir in terraform/hetzner terraform/aws terraform/azure; do
+            terraform -chdir="$dir" init -backend=false -input=false
+            terraform -chdir="$dir" validate
+          done
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Installer Ansible et ansible-lint
+        run: pip install ansible-core ansible-lint
+      - name: Lint Ansible
+        working-directory: ansible
+        run: |
+          ansible-galaxy collection install -r requirements.yml -p collections
+          cp inventory/hosts.example.ini inventory/hosts.ini
+          ANSIBLE_CONFIG=ansible.cfg ansible-playbook --syntax-check site.yml
+          ANSIBLE_CONFIG=ansible.cfg ansible-lint site.yml
+      - name: ShellCheck
+        run: shellcheck -x deploy.sh destroy.sh scripts/lib.sh
+
+  deploy:
+    name: Déploiement
+    needs: [test, infra]
+    if: >-
+      vars.DEPLOY_ENABLED == 'true' &&
+      github.ref == 'refs/heads/main' &&
+      (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
+    runs-on: ubuntu-latest
+    environment: production
+    concurrency:
+      group: deploy-production
+      cancel-in-progress: false
+    env:
+      PROVIDER: existing
+      ARCHITECTURE: single
+      VM_HOST: ${{ secrets.DEPLOY_HOST }}
+      VM_USER: ${{ secrets.DEPLOY_USER }}
+      DB_PASSWORD: ${{ secrets.DB_PASSWORD }}
+      SSH_KEY_PATH: ${{ github.workspace }}/.ci_ssh_key
+    steps:
+      - uses: actions/checkout@v4
+      - name: Vérifier que les secrets sont configurés
+        env:
+          SSH_PRIVATE_KEY: ${{ secrets.SSH_PRIVATE_KEY }}
+        run: |
+          missing=""
+          [ -n "$VM_HOST" ] || missing="$missing DEPLOY_HOST"
+          [ -n "$VM_USER" ] || missing="$missing DEPLOY_USER"
+          [ -n "$DB_PASSWORD" ] || missing="$missing DB_PASSWORD"
+          [ -n "$SSH_PRIVATE_KEY" ] || missing="$missing SSH_PRIVATE_KEY"
+          if [ -n "$missing" ]; then
+            echo "::error::Secrets manquants :$missing (voir README, section CI/CD)"
+            exit 1
+          fi
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install ansible-core
+      - name: Installer la clé SSH de déploiement
+        env:
+          SSH_PRIVATE_KEY: ${{ secrets.SSH_PRIVATE_KEY }}
+        run: |
+          umask 077
+          printf '%s\n' "$SSH_PRIVATE_KEY" > "$SSH_KEY_PATH"
+      - name: Déployer (même script qu'en local)
+        run: ./deploy.sh
+      - name: Supprimer la clé SSH
+        if: always()
+        run: rm -f "$SSH_KEY_PATH"

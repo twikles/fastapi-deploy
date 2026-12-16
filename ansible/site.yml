@@ -1,0 +1,53 @@
+---
+# Playbook principal : idempotent, peut être relancé autant de fois que nécessaire.
+#   ANSIBLE_CONFIG=ansible/ansible.cfg ansible-playbook ansible/site.yml
+
+- name: Vérifier la configuration et attendre les machines
+  hosts: all
+  gather_facts: false
+  tasks:
+    - name: Vérifier que le mot de passe de la base est fourni
+      ansible.builtin.assert:
+        that:
+          - db_password | length >= 16
+          - architecture in ['single', 'lb']
+        fail_msg: >-
+          DB_PASSWORD absent ou trop court (16 caractères minimum), ou architecture invalide.
+          Lancez le déploiement via ./deploy.sh, qui fournit ces valeurs.
+        quiet: true
+
+    - name: Attendre que la connexion SSH soit possible
+      ansible.builtin.wait_for_connection:
+        timeout: 300
+
+- name: Socle commun (paquets, pare-feu)
+  hosts: all
+  become: true
+  roles:
+    - common
+
+- name: Base de données PostgreSQL
+  hosts: db
+  become: true
+  roles:
+    - postgresql
+
+- name: Application FastAPI
+  hosts: app
+  become: true
+  # Mise à jour d'une machine à la fois : au niveau 3, l'autre continue de servir.
+  serial: 1
+  roles:
+    - app
+
+- name: Reverse proxy nginx (architecture simple)
+  hosts: proxy
+  become: true
+  roles:
+    - nginx
+
+- name: Load balancer HAProxy (niveau 3)
+  hosts: lb
+  become: true
+  roles:
+    - haproxy

@@ -1,0 +1,32 @@
+# Généré par Terraform puis écrit par deploy.sh : ne pas modifier à la main.
+[all:vars]
+ansible_user=${ssh_user}
+architecture=${architecture}
+
+[app]
+%{ for name, h in hosts ~}
+%{ if contains(["single", "app"], h.role) ~}
+${name} ansible_host=${h.public_ip} private_ip=${h.private_ip}
+%{ endif ~}
+%{ endfor ~}
+
+[db]
+%{ for name, h in hosts ~}
+%{ if contains(["single", "db"], h.role) ~}
+${name} ansible_host=${h.public_ip} private_ip=${h.private_ip}
+%{ endif ~}
+%{ endfor ~}
+
+[proxy]
+%{ for name, h in hosts ~}
+%{ if h.role == "single" ~}
+${name}
+%{ endif ~}
+%{ endfor ~}
+
+[lb]
+%{ for name, h in hosts ~}
+%{ if h.role == "lb" ~}
+${name} ansible_host=${h.public_ip} private_ip=${h.private_ip}
+%{ endif ~}
+%{ endfor ~}

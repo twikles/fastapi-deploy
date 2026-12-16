@@ -1,0 +1,28 @@
+# Configuration et secrets locaux
+deploy.env
+*.env
+!deploy.env.example
+.secrets/
+
+# Terraform
+.terraform/
+*.tfstate
+*.tfstate.*
+*.tfplan
+tfplan
+crash.log
+.terraform.lock.hcl.bak
+
+# Ansible
+ansible/inventory/hosts.ini
+ansible/collections/
+*.retry
+
+# Python
+__pycache__/
+*.pyc
+.venv/
+venv/
+.pytest_cache/
+.ruff_cache/
+local.db

@@ -1,0 +1,7 @@
+# Les scripts shell doivent garder des fins de ligne Unix, même clonés sous Windows.
+*.sh text eol=lf
+*.yml text eol=lf
+*.j2 text eol=lf
+*.tftpl text eol=lf
+*.ini text eol=lf
+*.cfg text eol=lf

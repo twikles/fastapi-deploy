@@ -1,0 +1,113 @@
+---
+- name: Installer Python et venv
+  ansible.builtin.apt:
+    name:
+      - python3
+      - python3-venv
+    lock_timeout: 300
+
+- name: Créer l'utilisateur système de l'application
+  ansible.builtin.user:
+    name: "{{ app_user }}"
+    system: true
+    home: "{{ app_dir }}"
+    create_home: false
+    shell: /usr/sbin/nologin
+
+- name: Créer les dossiers de l'application
+  ansible.builtin.file:
+    path: "{{ item }}"
+    state: directory
+    owner: root
+    group: root
+    mode: "0755"
+  loop:
+    - "{{ app_dir }}"
+    - "{{ app_dir }}/app"
+
+# Le code appartient à root : l'application peut le lire, pas le modifier.
+- name: Copier le code de l'application
+  ansible.builtin.copy:
+    src: "{{ item }}"
+    dest: "{{ app_dir }}/app/"
+    owner: root
+    group: root
+    mode: "0644"
+  with_fileglob:
+    - "{{ app_src_dir }}/*.py"
+  notify: Redémarrer l'application
+
+- name: Copier la liste des dépendances
+  ansible.builtin.copy:
+    src: "{{ app_requirements_file }}"
+    dest: "{{ app_dir }}/requirements.txt"
+    owner: root
+    group: root
+    mode: "0644"
+
+# Idempotent : pip ne signale un changement que s'il installe quelque chose.
+- name: Installer les dépendances Python dans un virtualenv
+  ansible.builtin.pip:
+    requirements: "{{ app_dir }}/requirements.txt"
+    virtualenv: "{{ app_dir }}/venv"
+    virtualenv_command: python3 -m venv
+  notify: Redémarrer l'application
+
+- name: Écrire le fichier d'environnement (contient le secret de la base)
+  ansible.builtin.template:
+    src: app.env.j2
+    dest: "/etc/{{ app_name }}.env"
+    owner: root
+    group: "{{ app_user }}"
+    mode: "0640"
+  no_log: true
+  notify: Redémarrer l'application
+
+- name: Créer les tables de la base (une seule fois pour toutes les VM)
+  ansible.builtin.command:
+    cmd: "{{ app_dir }}/venv/bin/python -m app.init_db"
+    chdir: "{{ app_dir }}"
+  environment:
+    DATABASE_URL: "{{ database_url }}"
+  become: true
+  become_user: "{{ app_user }}"
+  register: app_init_db
+  changed_when: "'CREATED' in app_init_db.stdout"
+  run_once: true
+
+- name: Installer le service systemd
+  ansible.builtin.template:
+    src: app.service.j2
+    dest: "/etc/systemd/system/{{ app_name }}.service"
+    owner: root
+    group: root
+    mode: "0644"
+  notify: Redémarrer l'application
+
+- name: Activer et démarrer le service
+  ansible.builtin.systemd_service:
+    name: "{{ app_name }}"
+    enabled: true
+    state: started
+    daemon_reload: true
+
+- name: Autoriser le load balancer à joindre l'application (niveau 3)
+  community.general.ufw:
+    rule: allow
+    port: "{{ app_port | string }}"
+    proto: tcp
+    from_ip: "{{ item }}"
+  loop: "{{ lb_private_ips }}"
+  when: architecture == 'lb'
+
+- name: Appliquer les redémarrages en attente
+  ansible.builtin.meta: flush_handlers
+
+- name: Vérifier que l'application répond sur /health
+  ansible.builtin.uri:
+    url: "http://127.0.0.1:{{ app_port }}/health"
+    status_code: 200
+  register: app_health
+  until: app_health.status == 200
+  retries: 15
+  delay: 2

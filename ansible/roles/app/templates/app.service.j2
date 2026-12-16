@@ -1,0 +1,23 @@
+# {{ ansible_managed }}
+[Unit]
+Description=FastAPI demo application
+After=network-online.target postgresql.service
+Wants=network-online.target
+
+[Service]
+User={{ app_user }}
+Group={{ app_user }}
+WorkingDirectory={{ app_dir }}
+EnvironmentFile=/etc/{{ app_name }}.env
+Environment=PYTHONDONTWRITEBYTECODE=1
+ExecStart={{ app_dir }}/venv/bin/uvicorn app.main:app --host {{ app_bind_host }} --port {{ app_port }} --workers {{ app_workers }} --proxy-headers
+Restart=on-failure
+RestartSec=3
+# Durcissement de base
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=full
+ProtectHome=true
+
+[Install]
+WantedBy=multi-user.target

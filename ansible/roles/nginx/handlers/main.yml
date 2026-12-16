@@ -1,0 +1,13 @@
+---
+# Les deux handlers écoutent le même événement et s'exécutent dans cet ordre :
+# on vérifie la syntaxe avant de recharger.
+- name: Vérifier la syntaxe de nginx
+  ansible.builtin.command: nginx -t
+  changed_when: false
+  listen: Recharger nginx
+
+- name: Recharger le service nginx
+  ansible.builtin.service:
+    name: nginx
+    state: reloaded
+  listen: Recharger nginx

@@ -1,0 +1,69 @@
+---
+- name: Installer PostgreSQL et le pilote Python utilisé par Ansible
+  ansible.builtin.apt:
+    name:
+      - postgresql
+      - python3-psycopg2
+    lock_timeout: 300
+
+- name: Démarrer PostgreSQL au boot
+  ansible.builtin.service:
+    name: postgresql
+    state: started
+    enabled: true
+
+- name: Trouver la version installée de PostgreSQL
+  ansible.builtin.shell: set -o pipefail && pg_lsclusters --no-header | awk 'NR==1 {print $1}'
+  args:
+    executable: /bin/bash
+  register: postgresql_version
+  changed_when: false
+
+- name: Définir le dossier de configuration
+  ansible.builtin.set_fact:
+    postgresql_conf_dir: "/etc/postgresql/{{ postgresql_version.stdout }}/main"
+
+- name: Choisir les interfaces d'écoute (local seulement en architecture simple)
+  ansible.builtin.lineinfile:
+    path: "{{ postgresql_conf_dir }}/postgresql.conf"
+    regexp: "^#?listen_addresses"
+    line: "listen_addresses = '{{ 'localhost' if architecture == 'single' else 'localhost,' + private_ip }}'"
+  notify: Redémarrer PostgreSQL
+
+- name: Autoriser les VM applicatives à se connecter (niveau 3)
+  ansible.builtin.blockinfile:
+    path: "{{ postgresql_conf_dir }}/pg_hba.conf"
+    marker: "# {mark} ANSIBLE - accès des VM applicatives"
+    state: "{{ 'present' if architecture == 'lb' else 'absent' }}"
+    block: |
+      {% for ip in app_private_ips %}
+      host {{ db_name }} {{ db_user }} {{ ip }}/32 scram-sha-256
+      {% endfor %}
+  notify: Redémarrer PostgreSQL
+
+- name: Appliquer la configuration avant de créer les comptes
+  ansible.builtin.meta: flush_handlers
+
+- name: Créer l'utilisateur de l'application
+  community.postgresql.postgresql_user:
+    name: "{{ db_user }}"
+    password: "{{ db_password }}"
+  become: true
+  become_user: postgres
+  no_log: true  # ne jamais afficher le mot de passe dans les logs
+
+- name: Créer la base de l'application
+  community.postgresql.postgresql_db:
+    name: "{{ db_name }}"
+    owner: "{{ db_user }}"
+  become: true
+  become_user: postgres
+
+- name: Ouvrir le port PostgreSQL aux seules VM applicatives (niveau 3)
+  community.general.ufw:
+    rule: allow
+    port: "5432"
+    proto: tcp
+    from_ip: "{{ item }}"
+  loop: "{{ app_private_ips }}"
+  when: architecture == 'lb'
