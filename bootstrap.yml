@@ -86,15 +86,36 @@
       ansible.builtin.set_fact:
         identity: "{{ identity_out.stdout | from_json }}"
 
+    # Identifiants numériques du compte et du dépôt : GitHub les inclut dans le jeton
+    # (format "repo:compte@id/dépôt@id"), ce qui empêche un dépôt recréé sous le même
+    # nom de se faire passer pour celui-ci.
+    - name: Lire les identifiants GitHub du dépôt
+      ansible.builtin.command: gh api repos/{{ cfg.github_repo }} --jq '"\(.owner.id) \(.id)"'
+      register: gh_ids
+      changed_when: false
+
     # GitHub présente un jeton signé pour l'environnement "production" de ce dépôt
     # uniquement : aucun autre dépôt ni aucune autre branche ne peut l'utiliser.
+    # Deux formats de sujet : l'ancien (compte/dépôt) et le nouveau (avec identifiants).
     - name: Autoriser le dépôt GitHub à se connecter (OIDC)
       ansible.builtin.command: >-
-        az identity federated-credential create -n github-production
+        az identity federated-credential create -n {{ item.name }}
         --identity-name {{ identity_name }} -g {{ state_rg }}
         --issuer https://token.actions.githubusercontent.com
-        --subject repo:{{ cfg.github_repo }}:environment:production
+        --subject {{ item.subject }}
         --audiences api://AzureADTokenExchange -o none
+      loop:
+        - name: github-production
+          subject: "repo:{{ cfg.github_repo }}:environment:production"
+        - name: github-production-ids
+          subject: >-
+            repo:{{ owner }}@{{ ids[0] }}/{{ repo }}@{{ ids[1] }}:environment:production
+      vars:
+        ids: "{{ gh_ids.stdout.split() }}"
+        owner: "{{ cfg.github_repo.split('/')[0] }}"
+        repo: "{{ cfg.github_repo.split('/')[1] }}"
+      loop_control:
+        label: "{{ item.subject }}"
       register: az_out
       retries: 4
       delay: 10
