@@ -16,6 +16,10 @@ echo $IP
 - [ ] Si elle a été détruite : `ansible-playbook deploy.yml` (≈ 15 min avec la base managée)
       **la veille**, pas pendant l'oral.
 - [ ] Session Azure active : `az account show -o table` (sinon `az login --use-device-code`).
+- [ ] **Sur le réseau de l'école**, tester SSH : `ssh azureuser@$IP hostname`. Beaucoup de
+      réseaux d'école bloquent le port 22 : dans ce cas, passer sur le **partage de
+      connexion du téléphone** pour les étapes qui utilisent `ssh` ou `deploy.yml`
+      (le site web, lui, marche sur n'importe quel réseau).
 - [ ] Onglets ouverts dans le navigateur :
       `http://<IP>/docs`, le dépôt GitHub, l'onglet **Actions** du dépôt.
 - [ ] Le prof a accès au dépôt (privé) : GitHub > Settings > Collaborators > Add people.

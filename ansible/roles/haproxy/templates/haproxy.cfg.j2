@@ -28,6 +28,13 @@ backend fastapi_apps
     http-check send meth GET uri /health
     http-check expect status 200
     default-server inter 5s fall 3 rise 2
+    # Entre l'arrêt d'une VM et sa détection par le health check (jusqu'à 15 s),
+    # une connexion refusée est renvoyée sur l'autre VM : le client ne voit pas
+    # d'erreur, même pendant une mise à jour. Sans risque de doublon : la requête
+    # n'a jamais atteint l'application.
+    retries 3
+    option redispatch 1
+    retry-on conn-failure
 {% for host in groups['app'] %}
     server {{ host }} {{ hostvars[host]['private_ip'] }}:{{ app_port }} check
 {% endfor %}
