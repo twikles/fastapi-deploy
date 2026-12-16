@@ -1,7 +1,7 @@
 # Configuration et secrets locaux
-deploy.env
+config.yml
 *.env
-!deploy.env.example
+deploy.env
 .secrets/
 
 # Terraform

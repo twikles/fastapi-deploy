@@ -4,7 +4,7 @@ Toutes les commandes se lancent dans **Ubuntu 24.04** (menu Démarrer), depuis l
 
 ```bash
 cd ~/fastapi-deploy
-IP=$(terraform -chdir=terraform/azure output -raw entrypoint_ip)   # adresse de la VM
+IP=$(terraform -chdir=terraform/azure output -raw entrypoint_ip)   # adresse du load balancer
 echo $IP
 ```
 
@@ -12,13 +12,9 @@ echo $IP
 
 ## Préparation (la veille et 15 min avant)
 
-- [ ] La VM tourne : `curl http://$IP/health` répond `{"status":"ok","database":"ok",...}`.
-- [ ] Si elle a été détruite : `./deploy.sh` (≈ 5 min) **la veille**, pas pendant l'oral.
-- [ ] **Si tu présentes depuis un autre réseau** (école...), SSH n'est autorisé que depuis
-      ton IP de la maison. Mets à jour le pare-feu depuis le nouveau réseau (≈ 1 min) :
-      ```bash
-      SSH_ALLOWED_CIDRS=$(curl -4 -s https://api.ipify.org)/32 ./deploy.sh
-      ```
+- [ ] L'infrastructure tourne : `curl http://$IP/health` répond `{"status":"ok","database":"ok",...}`.
+- [ ] Si elle a été détruite : `ansible-playbook deploy.yml` (≈ 15 min avec la base managée)
+      **la veille**, pas pendant l'oral.
 - [ ] Session Azure active : `az account show -o table` (sinon `az login --use-device-code`).
 - [ ] Onglets ouverts dans le navigateur :
       `http://<IP>/docs`, le dépôt GitHub, l'onglet **Actions** du dépôt.
@@ -32,24 +28,34 @@ echo $IP
 ### 1. Le problème et l'objectif (1 min)
 
 > « Déployer une application web avec sa base de données de façon **automatisée,
-> reproductible et sûre** : une seule commande crée le serveur, l'installe et vérifie
+> reproductible et sûre** : une seule commande crée les serveurs, les configure et vérifie
 > que tout marche. »
 
 ### 2. L'architecture (2 min) — montrer le schéma du README
 
 ```
-Internet ──:80──► nginx ──► FastAPI (127.0.0.1:8000) ──► PostgreSQL (localhost)
+                        ┌──► app-1 (FastAPI) ──┐
+Internet ──:80──► lb (HAProxy)                 ├──► PostgreSQL managé (Azure)
+                        └──► app-2 (FastAPI) ──┘
 ```
 
 Les points à dire :
 - **FastAPI** : l'API (créer / lire / supprimer des notes) + route `/health`.
-- **Terraform** crée l'infrastructure (VM, réseau, pare-feu, IP) sur Azure.
-- **Ansible** configure la VM (paquets, base, application, nginx, pare-feu).
-- **deploy.sh** enchaîne les deux en 5 étapes.
+- **Terraform** crée l'infrastructure sur Azure : 3 VM, réseau, pare-feu, IP, base managée.
+- **Ansible** configure les VM (paquets, application, HAProxy, pare-feu)
+  **et pilote Terraform** : tout part de `ansible-playbook deploy.yml`.
+- Base **managée** plutôt qu'une 4e VM : autorisé par le sujet, et l'abonnement étudiant
+  limite à 6 vCPU et 3 IP publiques par région.
 - Terraform est **multi-cloud** : même projet pour Azure, AWS ou Hetzner
   (un dossier par fournisseur, mêmes sorties).
 
-### 3. L'application en ligne (2 min)
+### 3. Le « seul script » (1 min) — ouvrir `deploy.yml`
+
+> « Une commande, quatre étapes : je lis ma configuration, Terraform crée ou met à jour
+> les serveurs, je génère l'inventaire à partir de ce que Terraform a créé, puis je
+> configure les serveurs et je vérifie que l'API répond. »
+
+### 4. L'application en ligne (2 min)
 
 Navigateur : `http://<IP>/docs` → `POST /notes` → **Try it out** → **Execute**,
 puis `GET /notes`. Ou en terminal :
@@ -61,71 +67,81 @@ curl -X POST http://$IP/notes -H 'Content-Type: application/json' \
 curl http://$IP/notes
 ```
 
-> « La note est écrite dans PostgreSQL : si je redémarre l'application, elle est toujours là. »
-
-### 4. La sécurité réseau (1 min)
+### 5. Le load balancing et la panne (2-3 min) — le moment fort
 
 ```bash
-curl -m 5 http://$IP:8000   # application : fermé depuis Internet
-curl -m 5 http://$IP:5432   # base de données : fermée
-ssh azureuser@$IP sudo ufw status   # pare-feu de la VM
+for i in 1 2 3 4; do curl -s -o /dev/null -D - http://$IP/health | grep -i x-instance; done
 ```
 
-> « Seuls les ports 80 (web) et 22 (SSH, limité à mon IP) sont ouverts. Double
-> protection : pare-feu Azure (Terraform) + pare-feu de la VM (Ansible). Les secrets
-> (mot de passe de la base) ne sont jamais dans Git. »
+> « Les requêtes alternent entre app-1 et app-2, et les deux lisent la même base. »
 
-### 5. Idempotence : relancer ne casse rien (1-2 min)
+Simuler une panne :
 
 ```bash
-./deploy.sh
+APP1=$(terraform -chdir=terraform/azure output -json servers | python3 -c 'import json,sys; print(json.load(sys.stdin)["app-1"]["public_ip"])')
+ssh azureuser@$APP1 sudo systemctl stop fastapi-app
+sleep 15
+for i in 1 2 3 4; do curl -s -w '  (HTTP %{http_code})\n' http://$IP/health; done
+ssh azureuser@$APP1 sudo systemctl start fastapi-app
 ```
 
-Montrer : « Infrastructure déjà à jour » et `changed=0` dans le récapitulatif Ansible.
+> « app-1 est en panne : HAProxy l'a retirée grâce au health check, le site répond
+> toujours (200) via app-2. Quand elle revient, elle est réintégrée automatiquement. »
 
-> « On peut relancer le script autant de fois qu'on veut : il ne recrée rien en double. »
-
-### 6. Mise à jour de l'application en direct (2 min) — le moment fort
+### 6. La sécurité réseau (1 min)
 
 ```bash
-sed -i 's/^app_version: .*/app_version: "1.1.0"/' ansible/group_vars/all.yml
-./deploy.sh
+curl -m 5 http://$APP1:8000   # application : fermée depuis Internet (seul le LB y accède)
+ssh azureuser@$IP sudo ufw status
+```
+
+> « Seuls le port 80 du load balancer et SSH (par clé uniquement, sans mot de passe)
+> sont ouverts. Double protection : pare-feu Azure (Terraform) + pare-feu des VM (Ansible).
+> La base n'accepte que les deux VM app, en TLS. Aucun secret n'est dans Git. »
+
+### 7. Idempotence : relancer ne casse rien (2 min)
+
+```bash
+ansible-playbook deploy.yml
+```
+
+Montrer : « Infrastructure déjà à jour » et `changed=0` dans le récapitulatif.
+
+> « On peut relancer autant de fois qu'on veut : rien n'est recréé en double. »
+
+### 8. Mise à jour sans coupure (2 min)
+
+```bash
+sed -i 's/^app_version: .*/app_version: "1.1.0"/' ansible/inventory/group_vars/all.yml
+ansible-playbook deploy.yml
 curl http://$IP/          # "version": "1.1.0"
 ```
 
-> « Ansible ne modifie que ce qui a changé et redémarre l'application. »
+> « Ansible met à jour les VM **une par une** (`serial: 1`) : pendant que app-1
+> redémarre, app-2 sert les clients. »
 
-(Après l'oral : `git checkout ansible/group_vars/all.yml` pour revenir en arrière.)
+(Après l'oral : `git checkout ansible/inventory/group_vars/all.yml` pour revenir en arrière.)
 
-### 7. La destruction protégée (30 s)
+### 9. La destruction protégée (30 s)
 
 ```bash
-./destroy.sh      # quand il demande le nom du projet, taper : non
+ansible-playbook destroy.yml      # quand il demande le nom du projet, taper : non
 ```
 
 > « Rien n'est supprimé sans taper explicitement le nom du projet. »
 
-### 8. La CI/CD (2 min) — onglet Actions sur GitHub
+### 10. La CI/CD (2 min) — onglet Actions sur GitHub
 
 - Chaque `push` lance : tests (sur un vrai PostgreSQL), lint Python, vérification
-  Terraform, lint Ansible, ShellCheck.
-- Le job **Déploiement** existe mais est **désactivé** tant que les secrets ne sont pas
-  configurés (variable `DEPLOY_ENABLED`) : la CI ne crée jamais de ressources cloud.
+  Terraform, lint Ansible.
+- Puis le job **Déploiement** lance **le même `ansible-playbook deploy.yml`** sur les
+  serveurs Azure : un `git push` met l'application à jour en production.
+- La clé SSH et le mot de passe sont des **secrets GitHub** chiffrés, jamais dans le code.
 
-### 9. Niveau 3 : load balancing (1 min, sans déployer)
+### 11. Conclusion (30 s)
 
-Montrer `ansible/roles/haproxy/templates/haproxy.cfg.j2` :
-- 1 VM HAProxy + 2 VM application + 1 base commune ;
-- health check `GET /health` toutes les 5 s, une VM en panne est retirée automatiquement ;
-- mise à jour VM par VM (`serial: 1`) → pas de coupure.
-
-> « Pas déployé en permanence : 4 VM coûtent ~4 fois plus. Une variable suffit :
-> `ARCHITECTURE=lb`. »
-
-### 10. Conclusion (30 s)
-
-Une commande pour déployer, une pour détruire, tout est versionné dans Git, testé par la
-CI, et portable d'un cloud à l'autre.
+Une commande pour déployer, une pour détruire, tout est versionné dans Git, testé et
+déployé par la CI, et portable d'un cloud à l'autre.
 
 ---
 
@@ -133,14 +149,16 @@ CI, et portable d'un cloud à l'autre.
 
 | Question | Réponse |
 |----------|---------|
-| Pourquoi Terraform **et** Ansible ? | Terraform crée l'infrastructure (déclaratif, garde un état) ; Ansible configure l'intérieur des machines. Chacun son rôle. |
-| C'est quoi l'idempotence ? | Relancer donne le même résultat sans effet de bord : rien de recréé, rien de modifié inutilement. |
-| Où est le mot de passe de la base ? | Généré automatiquement, stocké localement dans `.secrets/` (ignoré par Git), passé à Ansible par variable d'environnement, jamais affiché (`no_log`). |
+| Pourquoi Terraform **et** Ansible ? | Terraform crée l'infrastructure (déclaratif, garde un état) ; Ansible configure l'intérieur des machines et orchestre le tout. Chacun son rôle. |
+| Pourquoi Ansible pilote Terraform et pas l'inverse ? | Terraform sait créer des machines, pas les configurer. Ansible sait enchaîner les deux, avec le module officiel `community.general.terraform`. |
+| C'est quoi l'idempotence ? | Relancer donne le même résultat sans effet de bord : rien de recréé, rien de modifié inutilement (`changed=0`). |
+| Où est le mot de passe de la base ? | Généré automatiquement, stocké localement dans `.secrets/` (ignoré par Git), jamais affiché (`no_log`) ; dans GitHub, c'est un secret chiffré. |
+| Pourquoi une base managée ? | Le sujet l'autorise, Azure gère sauvegardes et mises à jour, et les quotas étudiants ne permettent pas 4 VM. |
+| Pourquoi la base est en Espagne ? | Azure manquait de capacité pour ce type de base en Suède ; la région est une simple variable (`db_location`). |
 | Pourquoi pas Docker ? | Sur une VM, un venv Python + systemd est plus simple. Docker est fourni en option pour le développement local (`docker compose up`). |
-| Pourquoi la Suède et pas la France ? | L'abonnement Azure étudiant n'autorise que certaines régions. |
-| Que se passe-t-il si la base tombe ? | `/health` renvoie 503 ; au niveau 3, HAProxy retire la VM concernée. |
+| Que se passe-t-il si une VM tombe ? | HAProxy la détecte via `/health` (toutes les 5 s) et envoie le trafic sur l'autre. |
 | Et si deux VM créent les tables en même temps ? | La création est faite une seule fois par Ansible (`run_once`), pas au démarrage de l'app. |
-| Combien ça coûte ? | ≈ 7-10 €/mois pour une VM (crédit étudiant), détruite après usage avec `./destroy.sh`. |
+| Combien ça coûte ? | ≈ 40 €/mois pour le niveau 3 (crédit étudiant), détruit après usage avec `destroy.yml`. |
 
 ---
 
@@ -155,10 +173,10 @@ docker compose up --build      # puis http://127.0.0.1:8000/docs
 ```
 
 Et montrer la CI sur GitHub (déjà exécutée) + des captures d'écran prises la veille
-(page `/docs`, sortie de `./deploy.sh`, onglet Actions vert).
+(page `/docs`, sortie de `ansible-playbook deploy.yml`, onglet Actions vert).
 
 ## Après l'oral
 
 ```bash
-./destroy.sh      # taper fastapi-demo pour confirmer → plus aucun coût
+ansible-playbook destroy.yml      # taper fastapi-demo pour confirmer → plus aucun coût
 ```

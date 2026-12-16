@@ -1,6 +1,7 @@
 ---
 # Playbook principal : idempotent, peut être relancé autant de fois que nécessaire.
-#   ANSIBLE_CONFIG=ansible/ansible.cfg ansible-playbook ansible/site.yml
+# Importé par deploy.yml (à lancer depuis la racine du dépôt) :
+#   ansible-playbook deploy.yml
 
 - name: Vérifier la configuration et attendre les machines
   hosts: all
@@ -13,7 +14,7 @@
           - architecture in ['single', 'lb']
         fail_msg: >-
           DB_PASSWORD absent ou trop court (16 caractères minimum), ou architecture invalide.
-          Lancez le déploiement via ./deploy.sh, qui fournit ces valeurs.
+          Lancez le déploiement via ansible-playbook deploy.yml, qui fournit ces valeurs.
         quiet: true
 
     - name: Attendre que la connexion SSH soit possible

@@ -1,0 +1,208 @@
+---
+# Déploiement complet en une seule commande :
+#   ansible-playbook deploy.yml
+#
+# 1. lit config.yml et vérifie les prérequis
+# 2. crée / met à jour l'infrastructure avec Terraform (module community.general.terraform)
+# 3. génère l'inventaire à partir des sorties Terraform
+# 4. configure les serveurs (ansible/site.yml)
+# 5. vérifie que l'API répond
+# Idempotent : relancer la commande ne recrée rien et applique seulement les écarts.
+
+- name: Préparer et créer l'infrastructure
+  hosts: localhost
+  connection: local
+  gather_facts: false
+  vars:
+    repo_root: "{{ playbook_dir }}"
+    generated_inventory: "{{ repo_root }}/ansible/inventory/hosts.ini"
+  tasks:
+    - name: Lire la configuration et vérifier les prérequis
+      ansible.builtin.include_tasks: ansible/tasks/prepare.yml
+
+    # ---------------------------------------------------------------- Terraform
+    - name: Infrastructure Terraform
+      when: cfg.provider != 'existing'
+      environment: "{{ tf_env }}"
+      block:
+        - name: Calculer le plan Terraform
+          community.general.terraform:
+            project_path: "{{ cfg.tf_dir }}"
+            state: planned
+            plan_file: "{{ cfg.tf_dir }}/tfplan"
+            force_init: true
+          register: tf_plan
+
+        - name: Analyser le plan
+          ansible.builtin.command: terraform show -json tfplan
+          args:
+            chdir: "{{ cfg.tf_dir }}"
+          register: tf_plan_json
+          changed_when: false
+          no_log: true
+
+        - name: Compter les changements prévus
+          ansible.builtin.set_fact:
+            tf_changes: "{{ plan.resource_changes | default([]) | rejectattr('change.actions', 'equalto', ['no-op'])
+                            | rejectattr('change.actions', 'equalto', ['read']) | list }}"
+            tf_output_changes: "{{ plan.output_changes | default({}) | dict2items
+                                   | rejectattr('value.actions', 'equalto', ['no-op']) | list | length }}"
+          vars:
+            plan: "{{ tf_plan_json.stdout | from_json }}"
+
+        - name: Afficher le plan
+          ansible.builtin.debug:
+            msg: >-
+              {{ (tf_changes | length == 0) | ternary('Infrastructure déjà à jour.',
+                 tf_changes | map(attribute='change.actions') | map('join', '/')
+                 | zip(tf_changes | map(attribute='address')) | map('join', '  ') | list) }}
+
+        - name: Lister les ressources qui seraient supprimées
+          ansible.builtin.set_fact:
+            tf_deletes: "{{ tf_changes | selectattr('change.actions', 'contains', 'delete') | map(attribute='address') | list }}"
+
+        # Une suppression demande TOUJOURS une confirmation explicite, même avec auto_approve.
+        - name: Confirmer les suppressions
+          ansible.builtin.pause:
+            prompt: >-
+              ATTENTION : {{ tf_deletes | length }} ressource(s) seront SUPPRIMÉES
+              ({{ tf_deletes | join(', ') }}). Tapez le nom du projet ({{ cfg.project }}) pour confirmer
+          register: delete_confirmation
+          when:
+            - tf_deletes | length > 0
+            - confirm_destroy | default('') != cfg.project
+
+        - name: Refuser sans confirmation des suppressions
+          ansible.builtin.assert:
+            that: confirm_destroy | default('') == cfg.project or delete_confirmation.user_input | default('') == cfg.project
+            fail_msg: "Confirmation incorrecte : rien n'a été modifié."
+            quiet: true
+          when: tf_deletes | length > 0
+
+        - name: Confirmer la création ou la modification
+          ansible.builtin.pause:
+            prompt: "Appliquer ces {{ tf_changes | length }} changement(s) ? Tapez oui pour continuer"
+          register: apply_confirmation
+          when:
+            - tf_changes | length > 0
+            - tf_deletes | length == 0
+            - not cfg.auto_approve
+
+        - name: Refuser sans confirmation
+          ansible.builtin.assert:
+            that: apply_confirmation.user_input | default('oui') | lower in ['oui', 'o', 'yes', 'y']
+            fail_msg: "Annulé : rien n'a été modifié."
+            quiet: true
+          when: apply_confirmation is not skipped
+
+        - name: Appliquer le plan Terraform
+          community.general.terraform:
+            project_path: "{{ cfg.tf_dir }}"
+            state: present
+            plan_file: "{{ cfg.tf_dir }}/tfplan"
+          register: tf_apply
+          when: tf_changes | length > 0 or tf_output_changes | int > 0
+
+        - name: Lire les sorties Terraform
+          ansible.builtin.command: terraform output -json
+          args:
+            chdir: "{{ cfg.tf_dir }}"
+          register: tf_outputs
+          changed_when: false
+          no_log: true
+
+        - name: Retenir l'inventaire et l'adresse d'entrée
+          ansible.builtin.set_fact:
+            inventory_content: "{{ (tf_outputs.stdout | from_json).ansible_inventory.value }}"
+            entrypoint: "{{ (tf_outputs.stdout | from_json).entrypoint_ip.value }}"
+
+      always:
+        - name: Supprimer le fichier de plan
+          ansible.builtin.file:
+            path: "{{ cfg.tf_dir }}/tfplan"
+            state: absent
+          # Fichier temporaire : sa suppression n'est pas un changement de l'infrastructure.
+          changed_when: false
+
+    # ------------------------------------------- Machines existantes (sans Terraform)
+    - name: Inventaire fourni (ex. pipeline CI/CD)
+      ansible.builtin.set_fact:
+        inventory_content: "{{ lookup('ansible.builtin.file', existing_inventory) }}"
+        entrypoint: "{{ entrypoint_host }}"
+      when:
+        - cfg.provider == 'existing'
+        - existing_inventory | default('') | length > 0
+
+    - name: Inventaire d'une VM unique existante
+      ansible.builtin.set_fact:
+        inventory_content: |
+          # Généré par deploy.yml (provider: existing).
+          [all:vars]
+          ansible_user={{ vm_user | default('ubuntu') }}
+          architecture=single
+
+          [app]
+          vm-1 ansible_host={{ vm_host }} private_ip=127.0.0.1
+
+          [db]
+          vm-1
+
+          [proxy]
+          vm-1
+
+          [lb]
+        entrypoint: "{{ vm_host }}"
+      when:
+        - cfg.provider == 'existing'
+        - existing_inventory | default('') | length == 0
+
+    - name: Exiger l'adresse des machines existantes
+      ansible.builtin.assert:
+        that: entrypoint | default('') | length > 0
+        fail_msg: >-
+          provider: existing nécessite vm_host (VM unique) ou existing_inventory + entrypoint_host.
+        quiet: true
+
+    # ------------------------------------------------------------------ Inventaire
+    - name: Écrire l'inventaire Ansible
+      ansible.builtin.copy:
+        content: "{{ inventory_content }}"
+        dest: "{{ generated_inventory }}"
+        mode: "0644"
+
+    - name: Recharger l'inventaire
+      ansible.builtin.meta: refresh_inventory
+
+    - name: Transmettre le mot de passe de la base et la clé SSH à chaque serveur
+      ansible.builtin.set_fact:
+        deploy_db_password: "{{ deploy_db_password }}"
+        ansible_ssh_private_key_file: "{{ cfg.ssh_key_path }}"
+      delegate_to: "{{ item }}"
+      delegate_facts: true
+      loop: "{{ groups['all'] }}"
+      no_log: true
+
+- name: Configurer les serveurs
+  ansible.builtin.import_playbook: ansible/site.yml
+
+- name: Vérifier le déploiement
+  hosts: localhost
+  connection: local
+  gather_facts: false
+  tasks:
+    - name: Attendre que l'API réponde via l'adresse publique
+      ansible.builtin.uri:
+        url: "http://{{ entrypoint }}/health"
+        status_code: 200
+      register: health
+      retries: 20
+      delay: 5
+      until: health.status == 200
+
+    - name: Afficher l'adresse de l'application
+      ansible.builtin.debug:
+        msg:
+          - "Application en ligne : http://{{ entrypoint }}"
+          - "Documentation interactive : http://{{ entrypoint }}/docs"
+          - "Santé : {{ health.json }}"
+          - "Liste des notes : curl http://{{ entrypoint }}/notes"

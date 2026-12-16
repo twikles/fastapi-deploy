@@ -1,7 +1,10 @@
-# Généré par Terraform puis écrit par deploy.sh : ne pas modifier à la main.
+# Généré par Terraform puis écrit par deploy.yml : ne pas modifier à la main.
 [all:vars]
 ansible_user=${ssh_user}
 architecture=${architecture}
+%{ for k, v in extra_vars ~}
+${k}=${v}
+%{ endfor ~}
 
 [app]
 %{ for name, h in hosts ~}

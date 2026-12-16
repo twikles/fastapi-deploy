@@ -41,8 +41,27 @@ variable "location" {
   default     = "swedencentral" # régions autorisées varient : voir README
 }
 
+variable "db_location" {
+  description = "Région de la base managée (niveau 3). Vide = même région que les VM. Utile quand Azure manque de capacité PostgreSQL dans la région des VM."
+  type        = string
+  default     = ""
+}
+
 variable "vm_size" {
   description = "Taille de VM (az vm list-skus --location <région> --resource-type virtualMachines)."
   type        = string
   default     = "Standard_B2ts_v2"
+}
+
+variable "db_password" {
+  description = "Mot de passe de la base managée (niveau 3). Fourni par deploy.yml, jamais écrit dans un fichier versionné."
+  type        = string
+  sensitive   = true
+  default     = ""
+}
+
+variable "managed_db_sku" {
+  description = "Taille de la base PostgreSQL managée (niveau 3)."
+  type        = string
+  default     = "B_Standard_B1ms"
 }

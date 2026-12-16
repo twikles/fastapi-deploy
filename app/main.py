@@ -44,7 +44,7 @@ def root():
 
 @app.get("/health")
 def health(session: Session = Depends(get_session)):
-    """Route de santé : utilisée par le load balancer et par deploy.sh."""
+    """Route de santé : utilisée par le load balancer et par deploy.yml."""
     try:
         session.execute(text("SELECT 1"))
     except Exception:  # noqa: BLE001 - toute erreur de base = service indisponible

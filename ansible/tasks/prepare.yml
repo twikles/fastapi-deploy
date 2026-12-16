@@ -1,0 +1,159 @@
+---
+# Tâches communes à deploy.yml et destroy.yml (exécutées sur localhost) :
+# lecture de config.yml, vérifications, secrets et variables pour Terraform.
+# Priorité des réglages : -e clé=valeur  >  config.yml  >  valeurs par défaut.
+
+- name: Chercher le fichier de configuration
+  ansible.builtin.stat:
+    path: "{{ repo_root }}/config.yml"
+  register: config_file
+
+- name: Charger config.yml
+  ansible.builtin.include_vars:
+    file: "{{ repo_root }}/config.yml"
+  when: config_file.stat.exists
+
+- name: Fixer la configuration (valeurs par défaut comprises)
+  ansible.builtin.set_fact:
+    cfg:
+      provider: "{{ provider | default('') }}"
+      architecture: "{{ architecture | default('single') }}"
+      project: "{{ project | default('fastapi-demo') }}"
+      ssh_key_path: "{{ ssh_key_path | default('~/.ssh/id_ed25519') | expanduser }}"
+      ssh_allowed_cidrs: "{{ ssh_allowed_cidrs | default(['0.0.0.0/0', '::/0']) }}"
+      terraform_vars: "{{ terraform_vars | default({}) }}"
+      auto_approve: "{{ auto_approve | default(false) | bool }}"
+      tf_dir: "{{ repo_root }}/terraform/{{ provider | default('') }}"
+
+- name: Vérifier la configuration
+  ansible.builtin.assert:
+    that:
+      - cfg.provider in ['azure', 'hetzner', 'aws', 'existing']
+      - cfg.architecture in ['single', 'lb']
+      - cfg.project is match('^[a-z][a-z0-9-]{1,20}$')
+    fail_msg: >-
+      Configuration invalide. Copiez config.example.yml en config.yml et renseignez
+      provider (azure | hetzner | aws | existing), architecture (single | lb) et
+      project (minuscules, chiffres, tirets). Valeurs lues : provider='{{ cfg.provider }}',
+      architecture='{{ cfg.architecture }}', project='{{ cfg.project }}'.
+    quiet: true
+
+- name: Afficher la configuration
+  ansible.builtin.debug:
+    msg: "Fournisseur : {{ cfg.provider }} | architecture : {{ cfg.architecture }} | projet : {{ cfg.project }}"
+
+- name: Vérifier la présence de la clé SSH
+  ansible.builtin.stat:
+    path: "{{ item }}"
+  loop:
+    - "{{ cfg.ssh_key_path }}"
+    - "{{ cfg.ssh_key_path }}.pub"
+  register: ssh_keys
+
+- name: Exiger la clé SSH (la clé publique seulement si Terraform crée les VM)
+  ansible.builtin.assert:
+    that: >-
+      ssh_keys.results[0].stat.exists and
+      (cfg.provider == 'existing' or ssh_keys.results[1].stat.exists)
+    fail_msg: >-
+      Clé SSH introuvable : {{ cfg.ssh_key_path }} (et .pub).
+      Créez-en une : ssh-keygen -t ed25519 -f {{ cfg.ssh_key_path }}
+    quiet: true
+
+# --- Mot de passe de la base : variable d'environnement DB_PASSWORD, sinon
+# --- .secrets/db_password (ignoré par Git), généré au premier déploiement.
+- name: Lire le mot de passe existant
+  ansible.builtin.stat:
+    path: "{{ repo_root }}/.secrets/db_password"
+  register: db_password_file
+  when: lookup('ansible.builtin.env', 'DB_PASSWORD') | length == 0
+
+- name: Générer le mot de passe de la base
+  when:
+    - lookup('ansible.builtin.env', 'DB_PASSWORD') | length == 0
+    - not db_password_file.stat.exists
+  block:
+    - name: Créer le dossier .secrets
+      ansible.builtin.file:
+        path: "{{ repo_root }}/.secrets"
+        state: directory
+        mode: "0700"
+
+    - name: Écrire un mot de passe aléatoire
+      # Préfixe "Fa9" : garantit majuscule + minuscule + chiffre (exigé par les bases managées).
+      ansible.builtin.copy:
+        content: "Fa9{{ lookup('ansible.builtin.password', '/dev/null', chars=['ascii_lowercase', 'digits'], length=40) }}"
+        dest: "{{ repo_root }}/.secrets/db_password"
+        mode: "0600"
+      no_log: true
+
+- name: Retenir le mot de passe de la base
+  ansible.builtin.set_fact:
+    deploy_db_password: >-
+      {{ lookup('ansible.builtin.env', 'DB_PASSWORD')
+         or lookup('ansible.builtin.file', repo_root ~ '/.secrets/db_password') }}
+  no_log: true
+
+- name: Vérifier le mot de passe de la base
+  ansible.builtin.assert:
+    that:
+      - deploy_db_password is match('^[A-Za-z0-9_-]{16,}$')
+      - deploy_db_password is search('[A-Z]')
+      - deploy_db_password is search('[a-z]')
+      - deploy_db_password is search('[0-9]')
+    fail_msg: >-
+      Le mot de passe de la base doit faire au moins 16 caractères (A-Z a-z 0-9 _ -),
+      avec majuscule, minuscule et chiffre. Supprimez .secrets/db_password pour en
+      générer un conforme.
+    quiet: true
+  no_log: true
+
+# --- Identifiants du fournisseur cloud (jamais dans le dépôt).
+- name: Lire l'abonnement Azure de la session az login
+  ansible.builtin.command: az account show --query id -o tsv
+  register: azure_account
+  changed_when: false
+  failed_when: false
+  retries: 3
+  delay: 5
+  until: azure_account.rc == 0
+  when: cfg.provider == 'azure'
+
+- name: Exiger une session Azure
+  ansible.builtin.assert:
+    that: azure_account.rc == 0
+    fail_msg: "Aucune session Azure. Connectez-vous : az login --use-device-code"
+    quiet: true
+  when: cfg.provider == 'azure'
+
+- name: Exiger le jeton Hetzner
+  ansible.builtin.assert:
+    that: >-
+      lookup('ansible.builtin.env', 'HCLOUD_TOKEN') | length > 0 or
+      lookup('ansible.builtin.fileglob', '~/.config/fastapi-deploy/hcloud_token') | length > 0
+    fail_msg: "Jeton Hetzner absent : export HCLOUD_TOKEN=... (ou ~/.config/fastapi-deploy/hcloud_token)"
+    quiet: true
+  when: cfg.provider == 'hetzner'
+
+- name: Préparer les variables d'environnement de Terraform
+  ansible.builtin.set_fact:
+    tf_env: >-
+      {{
+        {
+          'TF_IN_AUTOMATION': '1',
+          'TF_VAR_project': cfg.project,
+          'TF_VAR_architecture': cfg.architecture,
+          'TF_VAR_ssh_public_key_path': cfg.ssh_key_path ~ '.pub',
+          'TF_VAR_ssh_allowed_cidrs': cfg.ssh_allowed_cidrs | to_json,
+          'TF_VAR_db_password': deploy_db_password,
+        }
+        | combine(dict(cfg.terraform_vars | dict2items
+                       | map(attribute='key') | map('regex_replace', '^', 'TF_VAR_')
+                       | zip(cfg.terraform_vars.values() | map('string'))))
+        | combine({'ARM_SUBSCRIPTION_ID': azure_account.stdout | default('')} if cfg.provider == 'azure' else {})
+        | combine({'HCLOUD_TOKEN': lookup('ansible.builtin.env', 'HCLOUD_TOKEN')
+                   or lookup('ansible.builtin.file', '~/.config/fastapi-deploy/hcloud_token' | expanduser)}
+                  if cfg.provider == 'hetzner' else {})
+      }}
+  no_log: true
+  when: cfg.provider != 'existing'

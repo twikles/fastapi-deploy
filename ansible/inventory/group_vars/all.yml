@@ -1,0 +1,37 @@
+---
+# Variables communes (à côté de l'inventaire : valables quel que soit le playbook lancé).
+# `architecture` (single | lb) vient de l'inventaire généré :
+# ne la définissez pas ici, elle écraserait celle de l'inventaire.
+
+app_name: fastapi-app
+app_user: fastapi
+app_dir: /opt/fastapi-app
+app_port: 8000
+app_workers: 2
+app_version: "1.0.0"
+# Sources de l'application, côté machine qui lance Ansible.
+app_src_dir: "{{ inventory_dir }}/../../app"
+app_requirements_file: "{{ inventory_dir }}/../../requirements.txt"
+
+db_name: appdb
+# Base managée (niveau 3 sur Azure) : l'inventaire fournit managed_db_host et
+# managed_db_user ; le groupe [db] est alors vide et le rôle postgresql ne s'applique pas.
+db_user: "{{ managed_db_user | default('app') }}"
+# Secret : JAMAIS dans le dépôt. Transmis par deploy.yml (lu dans DB_PASSWORD ou .secrets/).
+db_password: "{{ deploy_db_password | default(lookup('ansible.builtin.env', 'DB_PASSWORD'), true) }}"
+
+# Adresse de PostgreSQL vue depuis l'application.
+db_host: >-
+  {{ managed_db_host if managed_db_host is defined
+     else ('127.0.0.1' if architecture == 'single' else hostvars[groups['db'][0]]['private_ip']) }}
+# Connexion chiffrée obligatoire vers une base managée (Internet), inutile en local.
+db_url_options: "{{ '?sslmode=require' if managed_db_host is defined else '' }}"
+database_url: >-
+  postgresql+psycopg://{{ db_user }}:{{ db_password | urlencode }}@{{ db_host }}:5432/{{ db_name }}{{ db_url_options }}
+
+# En architecture simple, uvicorn n'écoute qu'en local (nginx est devant).
+# Au niveau 3, il écoute sur toutes les interfaces, filtrées par le pare-feu.
+app_bind_host: "{{ '127.0.0.1' if architecture == 'single' else '0.0.0.0' }}"
+
+app_private_ips: "{{ groups['app'] | map('extract', hostvars, 'private_ip') | list }}"
+lb_private_ips: "{{ groups['lb'] | default([]) | map('extract', hostvars, 'private_ip') | list }}"

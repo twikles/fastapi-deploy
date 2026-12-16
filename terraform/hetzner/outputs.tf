@@ -18,6 +18,7 @@ output "ansible_inventory" {
     hosts        = local.hosts
     ssh_user     = local.ssh_user
     architecture = var.architecture
+    extra_vars   = {}
   })
 }
 

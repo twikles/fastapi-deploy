@@ -1,79 +1,90 @@
 # Déploiement automatisé d'une application FastAPI + PostgreSQL
 
 Projet pédagogique : une petite API de notes (FastAPI + PostgreSQL) déployée sur
-une VM Linux avec **Terraform** (création des VM) et **Ansible** (configuration),
+des VM Linux avec **Terraform** (création des VM) et **Ansible** (configuration),
 le tout lancé par **une seule commande** :
 
 ```bash
-./deploy.sh
+ansible-playbook deploy.yml
 ```
+
+Ansible orchestre tout : il demande à Terraform de créer l'infrastructure (module
+`community.general.terraform`), génère l'inventaire à partir des sorties Terraform,
+configure les serveurs, puis vérifie que l'API répond.
 
 Guide pour présenter le projet à l'oral : [DEMO.md](DEMO.md).
 
-Le projet progresse par niveaux, du déploiement sur une VM existante jusqu'à une
-architecture avec load balancer et une pipeline CI/CD.
-
 | Niveau | Contenu | Comment |
 |--------|---------|---------|
-| 0 | App FastAPI + PostgreSQL sur une VM | `PROVIDER=existing` |
-| 1 | Déploiement automatisé et idempotent | Ansible (`ansible/`) |
-| 2 | Création de la VM + déploiement en une commande | Terraform + `deploy.sh` / `destroy.sh` |
-| 3 | 1 load balancer + 2 VM app + 1 base commune | `ARCHITECTURE=lb` (optionnel, payant) |
+| 0 | App FastAPI + PostgreSQL sur une VM | `provider: existing` |
+| 1 | Mise à jour automatisée et idempotente | Ansible (`ansible/site.yml` + rôles) |
+| 2 | Création de la VM + déploiement en une commande | `deploy.yml` (Terraform + Ansible) / `destroy.yml` |
+| 3 | 1 load balancer + 2 VM app + 1 base commune | `architecture: lb` (payant) |
 | 4 | CI/CD | GitHub Actions (`.github/workflows/ci.yml`) |
 
 ---
 
 ## Architecture
 
-**Niveaux 0 à 2 (`ARCHITECTURE=single`)** : une seule VM Ubuntu 24.04.
+**Niveaux 0 à 2 (`architecture: single`)** : une seule VM Ubuntu 24.04.
 
 ```
 Internet ──:80──► nginx ──► uvicorn/FastAPI (127.0.0.1:8000) ──► PostgreSQL (localhost:5432)
-          ──:22──► SSH (plages SSH_ALLOWED_CIDRS)
+          ──:22──► SSH (plages ssh_allowed_cidrs, clé uniquement)
 ```
 
 Seuls les ports **22** (SSH) et **80** (HTTP) sont ouverts, à la fois dans le pare-feu
 du fournisseur (Terraform) et sur la VM (ufw). FastAPI et PostgreSQL n'écoutent qu'en local.
 
-**Niveau 3 (`ARCHITECTURE=lb`)** : quatre VM sur un réseau privé.
+**Niveau 3 (`architecture: lb`)** : un load balancer devant deux VM applicatives qui
+partagent la même base.
 
 ```
                         ┌──► app-1 :8000 ──┐
-Internet ──:80──► lb (HAProxy)             ├──► db (PostgreSQL :5432)
+Internet ──:80──► lb (HAProxy)             ├──► base PostgreSQL commune
                         └──► app-2 :8000 ──┘
 ```
 
+- **Azure** : base **managée** (Azure Database for PostgreSQL Flexible Server, TLS
+  obligatoire, accès limité aux IP des deux VM app). Le sujet l'autorise (« une VM ou
+  une base managée ») et cela tient dans les quotas d'Azure for Students (6 vCPU,
+  3 IP publiques par région) : 3 VM + 1 base managée.
+- **Hetzner / AWS** : base sur une 4e VM (`db`), accessible seulement depuis les VM app
+  (ufw + `pg_hba.conf`).
 - HAProxy répartit le trafic en *round robin* et interroge `GET /health` sur chaque VM
   toutes les 5 s (retrait après 3 échecs, retour après 2 succès).
-- Le port 8000 des VM app n'accepte que le load balancer ; le port 5432 de la base
-  n'accepte que les VM app (ufw + `pg_hba.conf`). Seul le LB est exposé en HTTP.
+- Le port 8000 des VM app n'accepte que le load balancer. Seul le LB est exposé en HTTP.
 - Ansible met à jour les VM app **une par une** (`serial: 1`) : l'autre continue de servir.
 - Simplification assumée : les VM internes gardent une IP publique pour qu'Ansible
   s'y connecte en SSH (en production, on passerait par un bastion).
 
 **Choix techniques**
 
+- **Un seul outil d'orchestration : Ansible.** Terraform crée les machines (ce qu'il fait
+  le mieux), Ansible le pilote puis configure les machines. Pas de script shell à maintenir.
 - Pas de Docker sur les VM : venv Python + service systemd, plus simple à comprendre.
   Docker reste une **option** pour le développement local (`docker-compose.yml`).
-- Terraform reste générique : un dossier par fournisseur (`terraform/hetzner`, `terraform/azure`,
-  `terraform/aws`) qui expose **les mêmes sorties** ; `deploy.sh` et Ansible ne dépendent
-  que de ce contrat (voir [terraform/README.md](terraform/README.md)). Aucun fournisseur
-  n'est imposé : choisissez-en un, ou utilisez une VM existante.
+- Terraform reste générique : un dossier par fournisseur (`terraform/azure`,
+  `terraform/hetzner`, `terraform/aws`) qui expose **les mêmes sorties** ; `deploy.yml`
+  ne dépend que de ce contrat (voir [terraform/README.md](terraform/README.md)).
 
 ## Arborescence
 
 ```
-app/                   Application FastAPI (main.py, modèles, init_db.py)
-tests/                 Tests pytest (SQLite par défaut, PostgreSQL en CI)
-ansible/               site.yml + rôles common, postgresql, app, nginx, haproxy
+deploy.yml             Déploiement complet : LA commande unique
+destroy.yml            Destruction de l'infrastructure (avec confirmation)
+config.example.yml     Exemple de configuration (sans secret) à copier en config.yml
+ansible.cfg            Configuration Ansible (lancer les commandes depuis la racine)
+ansible/site.yml       Configuration des serveurs (importé par deploy.yml)
+ansible/roles/         Rôles common, postgresql, app, nginx, haproxy
+ansible/tasks/         Tâches communes à deploy.yml et destroy.yml (config, secrets)
+ansible/inventory/     Inventaire généré + variables communes (group_vars)
+terraform/azure/       VM (et base managée au niveau 3) sur Microsoft Azure
 terraform/hetzner/     VM sur Hetzner Cloud
 terraform/aws/         VM sur AWS EC2
-terraform/azure/       VM sur Microsoft Azure
 terraform/templates/   Gabarit d'inventaire Ansible commun
-deploy.sh              Déploiement complet (commande unique)
-destroy.sh             Destruction de l'infrastructure (avec confirmation)
-scripts/lib.sh         Fonctions communes aux deux scripts
-deploy.env.example     Exemple de configuration (sans secret)
+app/                   Application FastAPI (main.py, modèles, init_db.py)
+tests/                 Tests pytest (SQLite par défaut, PostgreSQL en CI)
 docker-compose.yml     Option : environnement local app + PostgreSQL
 .github/workflows/     Pipeline CI/CD
 ```
@@ -86,17 +97,17 @@ Sur la machine qui lance le déploiement (Linux, macOS ou **WSL sous Windows**) 
 
 | Outil | Pour | Installation |
 |-------|------|--------------|
-| bash, ssh, curl | scripts | inclus dans la plupart des systèmes |
-| Ansible (ansible-core ≥ 2.15) | tous les niveaux | `pipx install --include-deps ansible` |
+| Ansible (ansible-core ≥ 2.16) | tous les niveaux | `pipx install --include-deps ansible` |
+| Collections Ansible | tous les niveaux | `ansible-galaxy collection install -r ansible/requirements.yml` (une fois) |
 | Terraform ≥ 1.5 | niveaux 2-3 | https://developer.hashicorp.com/terraform/install |
 | Une clé SSH | tous les niveaux | `ssh-keygen -t ed25519` |
-| Un compte cloud | niveaux 2-3 | Hetzner Cloud, AWS **ou** Azure (Azure for Students convient) |
+| Un compte cloud | niveaux 2-3 | Azure (Azure for Students convient), Hetzner Cloud **ou** AWS |
 | Azure CLI (`az`) | Azure uniquement | https://learn.microsoft.com/cli/azure/install-azure-cli-linux |
 
 > **Windows** : Ansible ne fonctionne pas nativement sous Windows. Utilisez WSL
 > (`wsl --install -d Ubuntu`) et clonez le projet **dans le système de fichiers Linux**
-> (`~/projets/...`), pas sous `/mnt/c/` : sinon les permissions de la clé SSH et du
-> fichier `ansible.cfg` posent problème.
+> (`~/projets/...`), pas sous `/mnt/c/` : un dossier modifiable par tous fait ignorer
+> `ansible.cfg` par Ansible (sécurité), et la clé SSH doit avoir des droits stricts.
 
 La VM cible doit être en **Ubuntu 24.04 LTS**.
 
@@ -105,26 +116,28 @@ La VM cible doit être en **Ubuntu 24.04 LTS**.
 ## Configuration
 
 ```bash
-cp deploy.env.example deploy.env
-chmod +x deploy.sh destroy.sh      # une fois, si les scripts ne sont pas exécutables
+cp config.example.yml config.yml
 ```
 
-Éditez `deploy.env` (ignoré par Git). Variables principales :
+Éditez `config.yml` (ignoré par Git) :
 
-| Variable | Valeurs | Défaut |
-|----------|---------|--------|
-| `PROVIDER` | `existing`, `hetzner`, `aws`, `azure` | — (obligatoire) |
-| `ARCHITECTURE` | `single`, `lb` | `single` |
-| `PROJECT` | préfixe des ressources | `fastapi-demo` |
-| `SSH_KEY_PATH` | clé privée (la `.pub` doit être à côté) | `~/.ssh/id_ed25519` |
-| `SSH_ALLOWED_CIDRS` | IP autorisées en SSH, séparées par des virgules | `0.0.0.0/0,::/0` |
-| `VM_HOST`, `VM_USER` | VM existante (`PROVIDER=existing`) | —, `ubuntu` |
-| `AUTO_APPROVE` | applique le plan Terraform sans question | `false` |
+| Clé | Valeurs | Défaut |
+|-----|---------|--------|
+| `provider` | `azure`, `hetzner`, `aws`, `existing` | — (obligatoire) |
+| `architecture` | `single`, `lb` | `single` |
+| `project` | préfixe des ressources | `fastapi-demo` |
+| `ssh_key_path` | clé privée (la `.pub` doit être à côté) | `~/.ssh/id_ed25519` |
+| `ssh_allowed_cidrs` | liste des IP autorisées en SSH | `[0.0.0.0/0, ::/0]` |
+| `terraform_vars` | variables Terraform du fournisseur (région, taille…) | `{}` |
+| `auto_approve` | applique le plan Terraform sans question | `false` |
+| `vm_host`, `vm_user` | VM existante (`provider: existing`) | —, `ubuntu` |
 
-Recommandé : limitez SSH à votre IP (`curl -4 ifconfig.me` pour la connaître),
-par exemple `SSH_ALLOWED_CIDRS=198.51.100.7/32`.
+Toute clé peut être remplacée en ligne de commande, sans modifier le fichier :
+`ansible-playbook deploy.yml -e architecture=lb`.
 
-Toute variable déjà définie dans l'environnement est prioritaire sur `deploy.env`.
+Recommandé : limitez SSH à votre IP (`curl -4 ifconfig.me`), par exemple
+`198.51.100.7/32`. Gardez `0.0.0.0/0` seulement si la pipeline GitHub doit déployer
+(ses adresses changent) : l'accès reste protégé par la clé SSH, sans mot de passe.
 
 ### Secrets
 
@@ -132,14 +145,14 @@ Aucun secret n'est stocké dans le dépôt.
 
 | Secret | Où le mettre |
 |--------|--------------|
-| Jeton Hetzner | `export HCLOUD_TOKEN=...`, ou fichier `~/.config/fastapi-deploy/hcloud_token` (droits 600) lu automatiquement (console Hetzner > projet > Security > API tokens, Read & Write) |
-| Identifiants AWS | `aws configure` ou `export AWS_PROFILE=...` |
 | Session Azure | `az login --use-device-code` (connexion dans le navigateur, aucun secret à copier) |
-| Mot de passe PostgreSQL | **généré automatiquement** au premier lancement dans `.secrets/db_password` (ignoré par Git), ou fourni via `export DB_PASSWORD=...` (≥ 16 caractères `A-Za-z0-9_-`) |
+| Jeton Hetzner | `export HCLOUD_TOKEN=...`, ou fichier `~/.config/fastapi-deploy/hcloud_token` (droits 600) |
+| Identifiants AWS | `aws configure` ou `export AWS_PROFILE=...` |
+| Mot de passe PostgreSQL | **généré automatiquement** au premier lancement dans `.secrets/db_password` (ignoré par Git), ou fourni via `export DB_PASSWORD=...` (≥ 16 caractères `A-Za-z0-9_-`, avec majuscule, minuscule et chiffre) |
 
-Le mot de passe n'apparaît pas dans les logs Ansible (`no_log`). Sur la VM, il se trouve
-dans `/etc/fastapi-app.env` (lisible par root et par l'utilisateur de l'application uniquement).
-Conservez `.secrets/db_password` : c'est lui qui est réutilisé à chaque relance.
+Le mot de passe n'apparaît jamais dans les logs Ansible (`no_log`). Sur les VM, il se
+trouve dans `/etc/fastapi-app.env` (lisible par root et l'utilisateur de l'application).
+Conservez `.secrets/db_password` : il est réutilisé à chaque relance.
 
 ---
 
@@ -150,8 +163,8 @@ Conservez `.secrets/db_password` : c'est lui qui est réutilisé à chaque relan
 Prérequis : une VM Ubuntu 24.04 joignable en SSH par clé, avec `sudo` sans mot de passe.
 
 ```bash
-# deploy.env : PROVIDER=existing, VM_HOST=<ip>, VM_USER=ubuntu
-./deploy.sh
+# config.yml : provider: existing, vm_host: <ip>, vm_user: ubuntu
+ansible-playbook deploy.yml
 ```
 
 Sans Terraform. Pensez à ouvrir les ports 22 et 80 dans le pare-feu de votre fournisseur.
@@ -159,49 +172,52 @@ Sans Terraform. Pensez à ouvrir les ports 22 et 80 dans le pare-feu de votre fo
 ### Niveau 2 : création de la VM + déploiement
 
 ```bash
-# Hetzner Cloud
-export HCLOUD_TOKEN=...            # deploy.env : PROVIDER=hetzner
-./deploy.sh
+# Azure (compte étudiant possible)
+az login --use-device-code         # config.yml : provider: azure
+ansible-playbook deploy.yml
+
+# ou Hetzner Cloud
+export HCLOUD_TOKEN=...            # config.yml : provider: hetzner
+ansible-playbook deploy.yml
 
 # ou AWS
-aws configure                      # deploy.env : PROVIDER=aws
-./deploy.sh
-
-# ou Azure (compte étudiant possible)
-az login --use-device-code         # deploy.env : PROVIDER=azure
-./deploy.sh
+aws configure                      # config.yml : provider: aws
+ansible-playbook deploy.yml
 ```
 
-Le script :
+`deploy.yml` :
 
-1. vérifie les outils, la configuration, la clé SSH et les identifiants ;
-2. lance `terraform plan` ; s'il y a des changements, il affiche le plan et demande `oui` ;
-3. écrit l'inventaire `ansible/inventory/hosts.ini` à partir des sorties Terraform ;
-4. lance le playbook Ansible ;
-5. vérifie `http://<ip>/health` et affiche l'URL et des exemples.
+1. lit `config.yml` et vérifie la clé SSH, les identifiants et le mot de passe de la base ;
+2. calcule le plan Terraform ; s'il y a des changements, il les affiche et demande `oui`
+   (toute **suppression** exige de taper le nom du projet, même avec `auto_approve`) ;
+3. applique le plan et écrit l'inventaire `ansible/inventory/hosts.ini` à partir des sorties Terraform ;
+4. configure les serveurs (`ansible/site.yml`) ;
+5. vérifie `http://<ip>/health` et affiche l'adresse de l'application.
 
-Il s'arrête à la première erreur avec un message explicite. Il est **relançable** : si
-l'infrastructure existe déjà, Terraform ne crée rien (« Infrastructure déjà à jour »)
-et Ansible ne modifie que ce qui a changé.
+Il s'arrête à la première erreur avec un message explicite. Il est **idempotent** :
+relancé sur une infrastructure à jour, Terraform affiche « Infrastructure déjà à jour »
+et Ansible termine avec `changed=0`.
 
-### Niveau 3 : load balancing (optionnel)
+### Niveau 3 : load balancing
 
-> ⚠️ **Coût** : 4 VM au lieu d'une. Ordres de grandeur (à vérifier sur les grilles
-> tarifaires actuelles) : Hetzner `cx23` ≈ 4 à 5 €/mois par VM, soit ≈ 16 à 20 €/mois ;
-> Azure `Standard_B2ts_v2` ≈ 7 à 10 €/mois par VM, IP publique comprise, soit ≈ 30 à 40 €/mois
-> (déduits du crédit Azure for Students) ;
-> AWS `t3.micro` à Paris ≈ 9 $/mois par VM + ≈ 3,6 $/mois par IPv4 publique, soit
-> ≈ 50 $/mois. La facturation est horaire : détruisez l'infrastructure après le TP.
+> ⚠️ **Coût** (ordres de grandeur, à vérifier sur les grilles actuelles ; facturation à
+> l'heure, détruisez après le TP) :
+> - Azure : 3 VM `Standard_B2ts_v2` (≈ 7 à 10 €/mois chacune) + base managée
+>   `B_Standard_B1ms` (≈ 15 €/mois), soit ≈ 40 €/mois déduits du crédit Azure for Students ;
+> - Hetzner : 4 VM `cx23` ≈ 16 à 20 €/mois ;
+> - AWS : 4 `t3.micro` + IPv4 publiques ≈ 50 $/mois.
 
-Une seule infrastructure par fournisseur à la fois : passer de `single` à `lb` **supprime
-la VM du niveau 2** (et ses données). Le script le détecte et demande de taper le nom du
-projet avant toute suppression. Le plus clair est de détruire d'abord :
+Une seule infrastructure par fournisseur à la fois : passer de `single` à `lb` supprime
+la VM du niveau 2. Le plus clair est de détruire d'abord :
 
 ```bash
-./destroy.sh
-# deploy.env : ARCHITECTURE=lb
-./deploy.sh
+ansible-playbook destroy.yml
+# config.yml : architecture: lb
+ansible-playbook deploy.yml
 ```
+
+Sur Azure, si la base managée manque de capacité dans la région des VM
+(`RegionalAllocationFailed`), placez-la ailleurs : `terraform_vars: {db_location: spaincentral}`.
 
 Vérifier la répartition (l'en-tête `X-Instance` alterne entre `app-1` et `app-2`) :
 
@@ -210,16 +226,17 @@ for i in 1 2 3 4; do curl -s -o /dev/null -D - http://<ip-lb>/health | grep -i x
 ```
 
 Tester la tolérance aux pannes : arrêtez l'app sur une VM, le trafic bascule sur l'autre
-en moins de 15 s.
+en moins de 15 s, sans erreur côté client.
 
 ```bash
-ssh root@<ip-app-1> systemctl stop fastapi-app     # (ubuntu@ sur AWS, azureuser@ sur Azure, avec sudo)
+ssh azureuser@<ip-app-1> sudo systemctl stop fastapi-app    # root@ sur Hetzner, ubuntu@ sur AWS
+ssh azureuser@<ip-app-1> sudo systemctl start fastapi-app
 ```
 
 Statistiques HAProxy via un tunnel SSH :
 
 ```bash
-ssh -L 8404:127.0.0.1:8404 root@<ip-lb>     # puis ouvrir http://localhost:8404
+ssh -L 8404:127.0.0.1:8404 azureuser@<ip-lb>     # puis ouvrir http://localhost:8404
 ```
 
 Les IP de chaque VM : `terraform -chdir=terraform/<fournisseur> output servers`.
@@ -230,7 +247,7 @@ Les IP de chaque VM : `terraform -chdir=terraform/<fournisseur> output servers`.
 
 ```bash
 curl http://<ip>/health
-# {"status":"ok","database":"ok","instance":"vm-1"}
+# {"status":"ok","database":"ok","instance":"app-1"}
 
 curl -X POST http://<ip>/notes -H 'Content-Type: application/json' \
      -d '{"title":"Bonjour","content":"Ma première note"}'
@@ -252,23 +269,22 @@ Documentation interactive : `http://<ip>/docs`.
 
 ## Mettre à jour l'application
 
-Modifiez le code dans `app/`, puis :
+Modifiez le code dans `app/` (ou `app_version` dans `ansible/inventory/group_vars/all.yml`), puis :
 
 ```bash
-./deploy.sh
+ansible-playbook deploy.yml
 ```
 
 Terraform ne change rien, Ansible copie le nouveau code, met à jour les dépendances si
-`requirements.txt` a changé et redémarre le service seulement si nécessaire.
+`requirements.txt` a changé et redémarre le service seulement si nécessaire, une VM à la fois.
 
-Pour ne relancer que la partie Ansible (inventaire déjà généré) :
+Pour ne relancer que la configuration des serveurs (niveau 1, inventaire déjà généré) :
 
 ```bash
-DB_PASSWORD="$(cat .secrets/db_password)" ANSIBLE_CONFIG=ansible/ansible.cfg \
-  ansible-playbook -i ansible/inventory/hosts.ini --private-key ~/.ssh/id_ed25519 ansible/site.yml
+DB_PASSWORD="$(cat .secrets/db_password)" ansible-playbook ansible/site.yml
 ```
 
-Simulation sans rien modifier : `ANSIBLE_EXTRA_ARGS="--check --diff" ./deploy.sh`.
+Ajoutez `--check --diff` pour simuler sans rien modifier.
 
 ## Développement local
 
@@ -305,30 +321,40 @@ Jobs :
 
 - **test** : `ruff check` puis `pytest` contre un vrai PostgreSQL (service Docker de la CI) ;
 - **infra** : `terraform fmt -check` + `terraform validate` (sans identifiants),
-  `ansible-playbook --syntax-check`, `ansible-lint`, `shellcheck` ;
-- **deploy** : lance `./deploy.sh` en mode `PROVIDER=existing` vers une VM déjà créée.
+  `ansible-playbook --syntax-check` et `ansible-lint` sur `deploy.yml`, `destroy.yml`, `site.yml` ;
+- **deploy** : lance **le même** `ansible-playbook deploy.yml` qu'en local, en mode
+  `provider=existing`, avec l'inventaire généré par Terraform.
 
 Le job **deploy** est ignoré tant que la variable `DEPLOY_ENABLED` n'est pas à `true`.
 La CI ne crée ni ne détruit jamais de ressources cloud (l'état Terraform est local) :
-créez la VM une fois depuis votre poste avec `./deploy.sh`, puis laissez la CI la mettre à jour.
+créez l'infrastructure une fois depuis votre poste, puis laissez la CI la mettre à jour.
 
 Pour l'activer (GitHub > Settings > Secrets and variables > Actions) :
 
 | Type | Nom | Valeur |
 |------|-----|--------|
-| Secret | `DEPLOY_HOST` | IP de la VM (`entrypoint_ip` de Terraform) |
-| Secret | `DEPLOY_USER` | `root` (Hetzner), `ubuntu` (AWS) ou `azureuser` (Azure) |
-| Secret | `SSH_PRIVATE_KEY` | clé privée SSH autorisée sur la VM (idéalement une clé dédiée à la CI) |
+| Secret | `DEPLOY_INVENTORY` | contenu de `ansible/inventory/hosts.ini` (généré par `deploy.yml`) |
+| Secret | `DEPLOY_ENTRYPOINT` | IP publique d'entrée (`terraform output -raw entrypoint_ip`) |
+| Secret | `SSH_PRIVATE_KEY` | clé privée SSH autorisée sur les VM |
 | Secret | `DB_PASSWORD` | contenu de `.secrets/db_password` |
 | Variable | `DEPLOY_ENABLED` | `true` |
 
+Avec GitHub CLI, depuis la racine du projet :
+
+```bash
+gh secret set DEPLOY_INVENTORY < ansible/inventory/hosts.ini
+terraform -chdir=terraform/azure output -raw entrypoint_ip | gh secret set DEPLOY_ENTRYPOINT
+gh secret set SSH_PRIVATE_KEY < ~/.ssh/id_ed25519
+gh secret set DB_PASSWORD < .secrets/db_password
+gh variable set DEPLOY_ENABLED --body true
+```
+
 Le job utilise l'environnement GitHub `production` : vous pouvez y ajouter une
 approbation manuelle (Settings > Environments). Si SSH est restreint à votre IP, la CI
-(dont les IP varient) ne pourra pas se connecter : élargissez `SSH_ALLOWED_CIDRS` ou
-utilisez un runner auto-hébergé.
+(dont les IP varient) ne pourra pas se connecter.
 
-Pour que la CI gère aussi Terraform, il faudrait un backend d'état distant (S3, etc.)
-et les identifiants cloud en secrets : volontairement hors du chemin de base.
+Pour que la CI gère aussi Terraform, il faudrait un backend d'état distant et les
+identifiants cloud en secrets : volontairement hors du chemin de base.
 
 ---
 
@@ -336,21 +362,23 @@ et les identifiants cloud en secrets : volontairement hors du chemin de base.
 
 | Symptôme | Piste |
 |----------|-------|
-| `commande 'ansible-playbook' introuvable` | installer Ansible (voir Prérequis) ; sous Windows, passer par WSL |
-| `HCLOUD_TOKEN n'est pas défini` | `export HCLOUD_TOKEN=...` dans le terminal courant |
-| `server type ... not found` (Hetzner) | `hcloud server-type list`, puis `TF_VAR_server_type=...` dans `deploy.env` |
-| `no default VPC` (AWS) | créer un VPC par défaut : `aws ec2 create-default-vpc` |
-| `RequestDisallowedByPolicy` (Azure) | région interdite par l'abonnement étudiant : voir les régions permises avec `az policy assignment list --query "[].parameters"` puis `TF_VAR_location=...` |
-| `SkuNotAvailable` (Azure) | taille indisponible : lister les tailles avec `az vm list-skus --location <région> --resource-type virtualMachines -o table` puis `TF_VAR_vm_size=...` |
-| Ansible : `UNREACHABLE` | VM encore en démarrage (relancer) ; vérifier `SSH_ALLOWED_CIDRS` et la clé ; `ssh -i <clé> <user>@<ip>` |
-| `REMOTE HOST IDENTIFICATION HAS CHANGED` | l'IP a été réattribuée à une nouvelle VM : `ssh-keygen -R <ip>` |
-| `Could not get lock /var/lib/dpkg/lock` | mises à jour automatiques au premier boot : relancer `./deploy.sh` |
-| `/health` renvoie 503 | base injoignable : `sudo systemctl status postgresql` sur la VM de base |
-| `/health` ne répond pas | `sudo systemctl status fastapi-app` et `sudo journalctl -u fastapi-app -n 50` |
+| `ansible-playbook: command not found` | installer Ansible (voir Prérequis) ; sous Windows, passer par WSL |
+| `couldn't resolve module/action 'community.general...'` | `ansible-galaxy collection install -r ansible/requirements.yml` |
+| `ignoring it as an ansible.cfg source` | dossier modifiable par tous (souvent sous `/mnt/c`) : cloner dans `~` ou `chmod -R go-w .` |
+| `Aucune session Azure` | `az login --use-device-code` |
+| `RequestDisallowedByPolicy` (Azure) | région interdite par l'abonnement étudiant : `az policy assignment list --query "[].parameters"`, puis `terraform_vars: {location: ...}` |
+| `SkuNotAvailable` / `AllocationFailed` (Azure) | taille indisponible : `az vm list-skus --location <région> --resource-type virtualMachines -o table`, puis `terraform_vars: {vm_size: ...}` |
+| `RegionalAllocationFailed` / `SKU is not supported` (base Azure) | `terraform_vars: {db_location: spaincentral}` (ou `switzerlandnorth`) |
+| `server type ... not found` (Hetzner) | `hcloud server-type list`, puis `terraform_vars: {server_type: ...}` |
+| `no default VPC` (AWS) | `aws ec2 create-default-vpc` |
+| Ansible : `UNREACHABLE` | VM encore en démarrage (relancer) ; vérifier `ssh_allowed_cidrs` et la clé ; `ssh -i <clé> <user>@<ip>` |
+| `REMOTE HOST IDENTIFICATION HAS CHANGED` | IP réattribuée à une nouvelle VM : `ssh-keygen -R <ip>` |
+| `Could not get lock /var/lib/dpkg/lock` | mises à jour automatiques au premier boot : relancer `deploy.yml` |
+| `/health` renvoie 503 | base injoignable : `sudo journalctl -u fastapi-app -n 50` |
 | 502/503 via le LB | aucune VM app saine : page de stats HAProxy (voir niveau 3) |
-| Plus de détails Ansible | `ANSIBLE_EXTRA_ARGS="-vv" ./deploy.sh` |
+| Plus de détails | `ansible-playbook deploy.yml -vv` |
 
-Logs utiles sur la VM :
+Logs utiles sur une VM :
 
 ```bash
 sudo journalctl -u fastapi-app -f
@@ -362,14 +390,13 @@ sudo ufw status verbose
 ## Destruction
 
 ```bash
-./destroy.sh
+ansible-playbook destroy.yml
 ```
 
-Le script affiche les ressources qui seront supprimées puis exige de **taper le nom du
+Le playbook affiche les ressources qui seront supprimées puis exige de **taper le nom du
 projet**. Sans terminal interactif, il refuse, sauf avec
-`CONFIRM_DESTROY=<nom-du-projet> ./destroy.sh`. Avec `PROVIDER=existing`, il ne supprime
-rien (la VM ne vient pas de Terraform).
+`ansible-playbook destroy.yml -e confirm_destroy=<nom-du-projet>`. Avec
+`provider: existing`, il ne supprime rien (la VM ne vient pas de Terraform).
 
 Ne supprimez pas `terraform/<fournisseur>/terraform.tfstate` avant d'avoir détruit
-l'infrastructure : sans lui, Terraform ne sait plus quelles ressources supprimer
-(il faudrait alors les supprimer depuis la console du fournisseur).
+l'infrastructure : sans lui, Terraform ne sait plus quelles ressources supprimer.

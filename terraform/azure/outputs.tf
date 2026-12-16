@@ -8,6 +8,12 @@ locals {
   }
 
   entrypoint = var.architecture == "lb" ? "lb" : "vm-1"
+
+  # Variables supplémentaires pour Ansible quand la base est managée.
+  extra_vars = local.managed_db ? {
+    managed_db_host = azurerm_postgresql_flexible_server.this[0].fqdn
+    managed_db_user = local.managed_db_user
+  } : {}
 }
 
 output "ansible_inventory" {
@@ -16,9 +22,14 @@ output "ansible_inventory" {
     hosts        = local.hosts
     ssh_user     = local.admin_user
     architecture = var.architecture
+    extra_vars   = local.extra_vars
   })
-  # Attendre que les VM existent avant que deploy.sh lance Ansible.
-  depends_on = [azurerm_linux_virtual_machine.this]
+  # Attendre que les VM, la base et ses règles d'accès existent avant Ansible.
+  depends_on = [
+    azurerm_linux_virtual_machine.this,
+    azurerm_postgresql_flexible_server_database.this,
+    azurerm_postgresql_flexible_server_firewall_rule.apps,
+  ]
 }
 
 output "entrypoint_ip" {

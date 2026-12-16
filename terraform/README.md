@@ -13,7 +13,7 @@ qui crée les VM pour l'architecture demandée et expose **les mêmes sorties** 
 Variables communes : `project`, `architecture` (`single` | `lb`),
 `ssh_public_key_path`, `ssh_allowed_cidrs`.
 
-`deploy.sh` ne connaît que ce contrat : il lance `terraform apply` dans
+`deploy.yml` ne connaît que ce contrat : il lance `terraform apply` dans
 `terraform/$PROVIDER`, lit `ansible_inventory` et `entrypoint_ip`, puis appelle Ansible.
 
 ## Ajouter un fournisseur
@@ -24,14 +24,14 @@ Variables communes : `project`, `architecture` (`single` | `lb`),
 3. Construire `local.hosts` (map nom → `{role, public_ip, private_ip}`) et le
    passer au gabarit `../templates/inventory.tftpl`.
 4. Ajouter la vérification des identifiants dans `check_provider_credentials`
-   de `deploy.sh`.
+   de `deploy.yml`.
 
 Image attendue : **Ubuntu 24.04 LTS** (les rôles Ansible utilisent `apt`).
 
 ## État Terraform
 
 L'état est local (`terraform/<fournisseur>/terraform.tfstate`, ignoré par Git).
-Il est indispensable pour que `deploy.sh` puisse être relancé sans recréer les VM
-et pour que `destroy.sh` sache quoi supprimer : ne le supprimez pas. Pour travailler
+Il est indispensable pour que `deploy.yml` puisse être relancé sans recréer les VM
+et pour que `destroy.yml` sache quoi supprimer : ne le supprimez pas. Pour travailler
 à plusieurs ou depuis la CI, configurez un backend distant (bloc `backend` commenté
 dans `versions.tf`).

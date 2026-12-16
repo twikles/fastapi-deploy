@@ -7,8 +7,9 @@
 #
 # Le déploiement ne s'exécute que si la variable de dépôt DEPLOY_ENABLED vaut "true"
 # (Settings > Secrets and variables > Actions > Variables) et que les secrets sont
-# renseignés : voir la section CI/CD du README. Il cible une VM existante
-# (PROVIDER=existing) : la CI ne crée ni ne détruit aucune ressource cloud.
+# renseignés : voir la section CI/CD du README. Il cible des VM déjà créées
+# par ansible-playbook deploy.yml (provider=existing) : la CI ne crée ni ne détruit
+# aucune ressource cloud, elle met à jour les serveurs existants.
 name: CI/CD
 
 on:
@@ -54,7 +55,7 @@ jobs:
         run: pytest -v
 
   infra:
-    name: Vérification Terraform, Ansible et scripts
+    name: Vérification Terraform et Ansible
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -72,15 +73,13 @@ jobs:
           python-version: "3.12"
       - name: Installer Ansible et ansible-lint
         run: pip install ansible-core ansible-lint
-      - name: Lint Ansible
-        working-directory: ansible
+      - name: Lint Ansible (playbooks de déploiement, destruction et configuration)
         run: |
-          ansible-galaxy collection install -r requirements.yml -p collections
-          cp inventory/hosts.example.ini inventory/hosts.ini
-          ANSIBLE_CONFIG=ansible.cfg ansible-playbook --syntax-check site.yml
-          ANSIBLE_CONFIG=ansible.cfg ansible-lint site.yml
-      - name: ShellCheck
-        run: shellcheck -x deploy.sh destroy.sh scripts/lib.sh
+          ansible-galaxy collection install -r ansible/requirements.yml -p ansible/collections
+          cp ansible/inventory/hosts.example.ini ansible/inventory/hosts.ini
+          cp config.example.yml config.yml
+          ansible-playbook --syntax-check deploy.yml destroy.yml
+          ansible-lint deploy.yml destroy.yml ansible/site.yml
 
   deploy:
     name: Déploiement
@@ -95,12 +94,11 @@ jobs:
       group: deploy-production
       cancel-in-progress: false
     env:
-      PROVIDER: existing
-      ARCHITECTURE: single
-      VM_HOST: ${{ secrets.DEPLOY_HOST }}
-      VM_USER: ${{ secrets.DEPLOY_USER }}
+      # Inventaire généré par Terraform lors du premier déploiement local + IP d'entrée.
+      DEPLOY_INVENTORY: ${{ secrets.DEPLOY_INVENTORY }}
+      DEPLOY_ENTRYPOINT: ${{ secrets.DEPLOY_ENTRYPOINT }}
+      # Lu par deploy.yml (variable d'environnement, jamais écrit dans le dépôt).
       DB_PASSWORD: ${{ secrets.DB_PASSWORD }}
-      SSH_KEY_PATH: ${{ github.workspace }}/.ci_ssh_key
     steps:
       - uses: actions/checkout@v4
       - name: Vérifier que les secrets sont configurés
@@ -108,8 +106,8 @@ jobs:
           SSH_PRIVATE_KEY: ${{ secrets.SSH_PRIVATE_KEY }}
         run: |
           missing=""
-          [ -n "$VM_HOST" ] || missing="$missing DEPLOY_HOST"
-          [ -n "$VM_USER" ] || missing="$missing DEPLOY_USER"
+          [ -n "$DEPLOY_INVENTORY" ] || missing="$missing DEPLOY_INVENTORY"
+          [ -n "$DEPLOY_ENTRYPOINT" ] || missing="$missing DEPLOY_ENTRYPOINT"
           [ -n "$DB_PASSWORD" ] || missing="$missing DB_PASSWORD"
           [ -n "$SSH_PRIVATE_KEY" ] || missing="$missing SSH_PRIVATE_KEY"
           if [ -n "$missing" ]; then
@@ -119,15 +117,24 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
-      - run: pip install ansible-core
-      - name: Installer la clé SSH de déploiement
+      - name: Installer Ansible
+        run: |
+          pip install ansible-core
+          ansible-galaxy collection install -r ansible/requirements.yml -p ansible/collections
+      - name: Installer la clé SSH et l'inventaire
         env:
           SSH_PRIVATE_KEY: ${{ secrets.SSH_PRIVATE_KEY }}
         run: |
           umask 077
-          printf '%s\n' "$SSH_PRIVATE_KEY" > "$SSH_KEY_PATH"
-      - name: Déployer (même script qu'en local)
-        run: ./deploy.sh
-      - name: Supprimer la clé SSH
+          printf '%s\n' "$SSH_PRIVATE_KEY" > "$RUNNER_TEMP/ci_ssh_key"
+          printf '%s\n' "$DEPLOY_INVENTORY" > "$RUNNER_TEMP/inventory.ini"
+      - name: Déployer (même playbook qu'en local)
+        run: >-
+          ansible-playbook deploy.yml
+          -e provider=existing
+          -e "existing_inventory=$RUNNER_TEMP/inventory.ini"
+          -e "entrypoint_host=$DEPLOY_ENTRYPOINT"
+          -e "ssh_key_path=$RUNNER_TEMP/ci_ssh_key"
+      - name: Supprimer la clé SSH et l'inventaire
         if: always()
-        run: rm -f "$SSH_KEY_PATH"
+        run: rm -f "$RUNNER_TEMP/ci_ssh_key" "$RUNNER_TEMP/inventory.ini"

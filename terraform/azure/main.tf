@@ -1,10 +1,12 @@
 locals {
   # Une entrée par VM. IP privées fixes pour rester stables entre deux apply.
+  # Niveau 3 sur Azure : la base commune est un PostgreSQL MANAGÉ (voir database.tf)
+  # et non une 4e VM : les abonnements étudiants sont limités à 6 vCPU et
+  # 3 IP publiques par région, soit 3 VM.
   servers = var.architecture == "lb" ? {
     lb    = { role = "lb", public_web = true, private_ip = "10.10.1.10" }
     app-1 = { role = "app", public_web = false, private_ip = "10.10.1.11" }
     app-2 = { role = "app", public_web = false, private_ip = "10.10.1.12" }
-    db    = { role = "db", public_web = false, private_ip = "10.10.1.20" }
     } : {
     vm-1 = { role = "single", public_web = true, private_ip = "10.10.1.10" }
   }

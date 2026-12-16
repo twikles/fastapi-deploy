@@ -1,0 +1,70 @@
+---
+# Destruction de toute l'infrastructure créée par deploy.yml :
+#   ansible-playbook destroy.yml
+#
+# Demande de taper le nom du projet. Sans terminal (CI), passez-le explicitement :
+#   ansible-playbook destroy.yml -e confirm_destroy=fastapi-demo
+
+- name: Détruire l'infrastructure
+  hosts: localhost
+  connection: local
+  gather_facts: false
+  vars:
+    repo_root: "{{ playbook_dir }}"
+  tasks:
+    - name: Lire la configuration et vérifier les prérequis
+      ansible.builtin.include_tasks: ansible/tasks/prepare.yml
+
+    - name: Rien à détruire pour des machines existantes
+      ansible.builtin.meta: end_play
+      when: cfg.provider == 'existing'
+
+    - name: Infrastructure Terraform
+      environment: "{{ tf_env }}"
+      block:
+        - name: Lister les ressources gérées
+          ansible.builtin.command: terraform state list
+          args:
+            chdir: "{{ cfg.tf_dir }}"
+          register: tf_state
+          changed_when: false
+          failed_when: false
+
+        - name: Rien à détruire
+          ansible.builtin.debug:
+            msg: "Aucune ressource dans l'état Terraform ({{ cfg.provider }}) : rien à détruire."
+          when: tf_state.stdout_lines | default([]) | length == 0
+
+        - name: Arrêter s'il n'y a rien à détruire
+          ansible.builtin.meta: end_play
+          when: tf_state.stdout_lines | default([]) | length == 0
+
+        - name: Afficher ce qui va être supprimé
+          ansible.builtin.debug:
+            msg: "{{ ['Ressources qui seront SUPPRIMÉES définitivement :'] + tf_state.stdout_lines }}"
+
+        - name: Demander la confirmation
+          ansible.builtin.pause:
+            prompt: "Tapez le nom du projet ({{ cfg.project }}) pour tout supprimer, autre chose pour annuler"
+          register: confirmation
+          when: confirm_destroy | default('') != cfg.project
+
+        - name: Annuler sans confirmation exacte
+          ansible.builtin.assert:
+            that: confirm_destroy | default('') == cfg.project or confirmation.user_input | default('') == cfg.project
+            fail_msg: "Confirmation incorrecte : rien n'a été supprimé."
+            quiet: true
+
+        - name: Supprimer l'infrastructure
+          community.general.terraform:
+            project_path: "{{ cfg.tf_dir }}"
+            state: absent
+
+        - name: Supprimer l'inventaire devenu obsolète
+          ansible.builtin.file:
+            path: "{{ repo_root }}/ansible/inventory/hosts.ini"
+            state: absent
+
+        - name: Terminé
+          ansible.builtin.debug:
+            msg: "Infrastructure supprimée. Le mot de passe de la base reste dans .secrets/ (supprimez-le si besoin)."
